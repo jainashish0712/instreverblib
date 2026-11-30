@@ -23,6 +23,8 @@
 #import <dlfcn.h>
 #import <pthread.h>
 #import <mach/mach.h>
+#import <mach/mach_time.h>
+#include <stdatomic.h>
 #import <mach/vm_map.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -31,6 +33,8 @@
 #import <unistd.h>
 #import <fcntl.h>
 #import <time.h>
+#import <sys/stat.h>
+#import <sys/types.h>
 #import "InstagramReverb.h"
 #import "InstagramWifiSpoofer.h"
 #import "InstagramDash1440p.h"
@@ -49,12 +53,42 @@ typedef struct section section_t;
 #endif
 
 // ============================================================================
-// Runtime File-Based Diagnostic Logger & Crash Reporter
+// Runtime File-Based Diagnostic Logger & Crash Reporter (Auto-Capped to 256 KB)
 // ============================================================================
 static FILE *g_logFile = NULL;
 static char g_logFilePath[1024] = {0};
 static char g_crashFilePath[1024] = {0};
 static pthread_mutex_t g_logMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void SanitizeTweakLogs(void) {
+    @autoreleasepool {
+        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString *docDir = paths.firstObject;
+        if (!docDir) return;
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+
+        // 1. Cap / rotate InstagramReverb.log if it exists and exceeds 256 KB
+        NSString *logPath = [docDir stringByAppendingPathComponent:@"InstagramReverb.log"];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:nil];
+        if (attrs && [attrs fileSize] > (256 * 1024)) {
+            [fm removeItemAtPath:logPath error:nil];
+        }
+
+        // 2. Remove historical unneeded Instagram1440p.log dumps
+        NSString *p1440Log = [docDir stringByAppendingPathComponent:@"Instagram1440p.log"];
+        if ([fm fileExistsAtPath:p1440Log]) {
+            [fm removeItemAtPath:p1440Log error:nil];
+        }
+
+        // 3. Cap InstagramReverb_crash.log if it exceeds 64 KB
+        NSString *crashPath = [docDir stringByAppendingPathComponent:@"InstagramReverb_crash.log"];
+        NSDictionary *crashAttrs = [fm attributesOfItemAtPath:crashPath error:nil];
+        if (crashAttrs && [crashAttrs fileSize] > (64 * 1024)) {
+            [fm removeItemAtPath:crashPath error:nil];
+        }
+    }
+}
 
 static void IGLog(const char *format, ...) {
     char msg[1024];
@@ -66,19 +100,33 @@ static void IGLog(const char *format, ...) {
     // 1. Console / os_log
     NSLog(@"[InstagramReverb] %s", msg);
 
-    // 2. Thread-safe persistent file logging
+#if defined(DEBUG) || defined(ENABLE_PERSISTENT_LOGGING)
+    // 2. Thread-safe size-capped persistent file logging (max 256 KB)
     pthread_mutex_lock(&g_logMutex);
-    if (g_logFile) {
-        time_t rawtime;
-        struct tm *timeinfo;
-        char timeBuf[32];
-        time(&rawtime);
-        timeinfo = localtime(&rawtime);
-        strftime(timeBuf, sizeof(timeBuf), "%H:%M:%S", timeinfo);
-        fprintf(g_logFile, "[%s] %s\n", timeBuf, msg);
-        fflush(g_logFile);
+    if (g_logFilePath[0]) {
+        if (!g_logFile) {
+            g_logFile = fopen(g_logFilePath, "a");
+        }
+        if (g_logFile) {
+            long currentSize = ftell(g_logFile);
+            if (currentSize > (256 * 1024)) {
+                fclose(g_logFile);
+                g_logFile = fopen(g_logFilePath, "w");
+            }
+            if (g_logFile) {
+                time_t rawtime;
+                struct tm *timeinfo;
+                char timeBuf[32];
+                time(&rawtime);
+                timeinfo = localtime(&rawtime);
+                strftime(timeBuf, sizeof(timeBuf), "%H:%M:%S", timeinfo);
+                fprintf(g_logFile, "[%s] %s\n", timeBuf, msg);
+                fflush(g_logFile);
+            }
+        }
     }
     pthread_mutex_unlock(&g_logMutex);
+#endif
 }
 
 // POSIX Signal Handler for hardware faults
@@ -88,8 +136,16 @@ static void SignalCrashHandler(int sig, siginfo_t *info, void *context) {
                           (sig == SIGABRT) ? "SIGABRT (Abort / Assertion Failure)" :
                           (sig == SIGILL)  ? "SIGILL (Illegal Instruction)" : "UNKNOWN SIGNAL";
 
-    int fd = open(g_crashFilePath[0] ? g_crashFilePath : "/tmp/InstagramReverb_crash.log",
-                  O_WRONLY | O_CREAT | O_APPEND, 0644);
+    const char *targetPath = g_crashFilePath[0] ? g_crashFilePath : "/tmp/InstagramReverb_crash.log";
+    int openFlags = O_WRONLY | O_CREAT;
+    struct stat st;
+    if (stat(targetPath, &st) == 0 && st.st_size > (64 * 1024)) {
+        openFlags |= O_TRUNC;
+    } else {
+        openFlags |= O_APPEND;
+    }
+
+    int fd = open(targetPath, openFlags, 0644);
     if (fd >= 0) {
         time_t rawtime;
         time(&rawtime);
@@ -193,6 +249,8 @@ typedef struct {
     bool enabled;
 } ReverbDSP;
 
+// Shared user parameters (targets, damping, enabled) written by the public setters. Audio is no longer
+// processed through g_dsp's own buffers — each stream has a per-stream instance (see DSPCreateInstance).
 static ReverbDSP g_dsp;
 
 static inline float SoftClip(float x) {
@@ -215,6 +273,26 @@ static inline float ProcessAllpass(AllpassFilter *af, float input) {
     af->buffer[af->bufIdx] = input + (bufOut * 0.5f);
     if (++af->bufIdx >= af->bufSize) af->bufIdx = 0;
     return output;
+}
+
+// Precomputed Hann window for the pitch-shifter crossfade (1024-sample window + 1 guard entry), built once
+// at init. Replaces two per-sample cosf() calls in the hot loop; linear-interpolation error < 3e-6 (inaudible).
+// HANN_SIZE must equal the pitch shifter's windowSize (1024) in ProcessSampleStereo.
+#define HANN_SIZE 1024
+static float g_hann[HANN_SIZE + 1];
+
+static void InitHannTable(void) {
+    for (int k = 0; k <= HANN_SIZE; ++k) {
+        g_hann[k] = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * (float)k / (float)HANN_SIZE));
+    }
+}
+
+static inline float HannLookup(float off) {  // off in [0, HANN_SIZE]
+    int i = (int)off;
+    if (i < 0) i = 0;
+    if (i > HANN_SIZE - 1) i = HANN_SIZE - 1;  // guard: phase wrap can land exactly on 1024.0f
+    float frac = off - (float)i;
+    return g_hann[i] + frac * (g_hann[i + 1] - g_hann[i]);
 }
 
 static inline void ProcessSampleStereo(ReverbDSP *dsp, float inL, float inR, float *outL, float *outR) {
@@ -245,8 +323,10 @@ static inline void ProcessSampleStereo(ReverbDSP *dsp, float inL, float inR, flo
         float off1 = dsp->pitchPhase + halfWindow;
         if (off1 >= windowSize) off1 -= windowSize;
 
-        float w0 = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * off0 / windowSize));
-        float w1 = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * off1 / windowSize));
+        // Table lookup instead of cosf(). w1 needs no lookup at all: off1 = off0 + N/2, and
+        // cos(θ + π) = −cos θ  ⇒  w1 = 1 − w0 exactly (same output as before, one cheap op).
+        float w0 = HannLookup(off0);
+        float w1 = 1.0f - w0;
 
         float readIdx0 = (float)dsp->pitchWriteIdx - off0;
         float readIdx1 = (float)dsp->pitchWriteIdx - off1;
@@ -392,6 +472,101 @@ static inline void ProcessRawAudioBytes(ReverbDSP *dsp, void *data, UInt32 numFr
         }
     }
 }
+
+// ============================================================================
+// Per-Stream DSP Instances
+// Each audio stream (AudioQueue tap / FNF wrapper / MTAudioProcessingTap) gets its own ReverbDSP, so
+// concurrent streams (outgoing + incoming + preloaded/muted reels) never interleave samples into one
+// shared set of delay lines — that collision caused the ~4s popping at reel start. Every new stream also
+// starts silent (no stale tail from the previous reel). Instances are allocated at tap/queue creation,
+// never inside the real-time render callback.
+// ============================================================================
+// [PROF] TEMPORARY — reverb DSP load measurement (Step 0). Remove with the rest of the profiling.
+static _Atomic uint64_t g_revTicks = 0;      // mach ticks spent inside ProcessAudioBufferList
+static _Atomic uint64_t g_revStartTick = 0;  // first processed buffer (wall-clock origin)
+static _Atomic int g_revLiveStreams = 0;     // live per-stream DSP instances
+
+static ReverbDSP *DSPCreateInstance(void) {
+    ReverbDSP *dsp = (ReverbDSP *)calloc(1, sizeof(ReverbDSP));  // ~93 KB, zeroed = silent delay lines
+    if (!dsp) return NULL;
+    atomic_fetch_add(&g_revLiveStreams, 1);  // [PROF]
+    for (int i = 0; i < COMB_COUNT; ++i) {
+        dsp->combL[i].bufSize = kCombLengthsL[i];
+        dsp->combR[i].bufSize = kCombLengthsR[i];
+    }
+    for (int i = 0; i < ALLPASS_COUNT; ++i) {
+        dsp->allpassL[i].bufSize = kAllpassLengthsL[i];
+        dsp->allpassR[i].bufSize = kAllpassLengthsR[i];
+    }
+    // Start at the current settings so a new stream doesn't ramp from zero.
+    dsp->damping = g_dsp.damping;
+    dsp->roomSize = dsp->targetRoomSize = g_dsp.targetRoomSize;
+    dsp->wet = dsp->targetWet = g_dsp.targetWet;
+    dsp->dry = dsp->targetDry = g_dsp.targetDry;
+    dsp->semitones = dsp->targetSemitones = g_dsp.targetSemitones;
+    dsp->pitchRatio = dsp->targetPitchRatio = g_dsp.targetPitchRatio;
+    dsp->enabled = g_dsp.enabled;
+    return dsp;  // dsp->lock is unused for instances (only g_dsp.lock guards the setters)
+}
+
+// Copy the shared user parameters into an instance once per buffer. Lock-free on purpose (real-time
+// thread): aligned 32-bit float/bool reads can't tear on arm64; a value one buffer stale is harmless.
+static inline void DSPSyncParams(ReverbDSP *dsp) {
+    dsp->targetRoomSize = g_dsp.targetRoomSize;
+    dsp->targetWet = g_dsp.targetWet;
+    dsp->targetDry = g_dsp.targetDry;
+    dsp->targetSemitones = g_dsp.targetSemitones;
+    dsp->targetPitchRatio = g_dsp.targetPitchRatio;
+    dsp->damping = g_dsp.damping;
+    dsp->enabled = g_dsp.enabled;
+}
+
+// Single release point for instances (keeps the [PROF] live-stream count accurate).
+static void DSPDestroyInstance(ReverbDSP *dsp) {
+    if (!dsp) return;
+    atomic_fetch_sub(&g_revLiveStreams, 1);  // [PROF]
+    free(dsp);
+}
+
+// Sync params + process one buffer, timing the DSP work for the [PROF] HUD readout.
+static inline void DSPProcess(ReverbDSP *dsp, UInt32 frames, AudioBufferList *ioData) {
+    uint64_t t0 = mach_absolute_time();
+    uint64_t expected = 0;
+    atomic_compare_exchange_strong(&g_revStartTick, &expected, t0);  // [PROF] first buffer = origin
+    DSPSyncParams(dsp);
+    ProcessAudioBufferList(dsp, frames, ioData);
+    atomic_fetch_add(&g_revTicks, mach_absolute_time() - t0);  // [PROF]
+}
+
+// [PROF] Public: DSP time as % of one core since the first processed buffer, total DSP ms, live streams.
+void InstagramReverb_GetDSPLoad(double *percentOfOneCore, double *totalMs, int *liveStreams) {
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    uint64_t ticks = atomic_load(&g_revTicks);
+    uint64_t start = atomic_load(&g_revStartTick);
+    uint64_t now = mach_absolute_time();
+    double ms = (double)ticks * (double)tb.numer / (double)tb.denom / 1.0e6;
+    double wallMs = start ? (double)(now - start) * (double)tb.numer / (double)tb.denom / 1.0e6 : 0.0;
+    if (percentOfOneCore) *percentOfOneCore = (wallMs > 0.0) ? (ms / wallMs * 100.0) : 0.0;
+    if (totalMs) *totalMs = ms;
+    if (liveStreams) *liveStreams = atomic_load(&g_revLiveStreams);
+}
+
+// Owns an FNF wrapper's instance; frees it when the last strong reference drops (so a render callback
+// holding a strong ref keeps it alive even if the wrapper swaps or clears it concurrently).
+@interface IGReverbDSPHolder : NSObject
+@property (nonatomic, assign) ReverbDSP *dsp;
+@end
+@implementation IGReverbDSPHolder
+- (void)dealloc {
+    if (_dsp) {
+        DSPDestroyInstance(_dsp);
+        _dsp = NULL;
+    }
+}
+@end
+
+static const char kFNFDSPKey = 0;
 
 // ============================================================================
 // Real Function Pointers (Directly bound to underlying system implementations)
@@ -545,6 +720,7 @@ typedef struct {
     AudioQueueRef aq;
     AudioQueueProcessingTapRef tap;
     AudioStreamBasicDescription format;
+    ReverbDSP *dsp;   // per-stream instance passed to the tap as client data
     bool active;
 } TrackedAQ;
 
@@ -571,8 +747,9 @@ static void MyAudioQueueProcessingTapCallback(
         ioData
     );
 
-    if (status == noErr && ioData != NULL && outNumberFrames != NULL && *outNumberFrames > 0 && g_dsp.enabled) {
-        ProcessAudioBufferList(&g_dsp, *outNumberFrames, ioData);
+    ReverbDSP *dsp = (ReverbDSP *)inClientData;  // per-stream instance (see EnsureAudioQueueTapped)
+    if (dsp && status == noErr && ioData != NULL && outNumberFrames != NULL && *outNumberFrames > 0 && g_dsp.enabled) {
+        DSPProcess(dsp, *outNumberFrames, ioData);
     }
 }
 
@@ -598,11 +775,15 @@ static void EnsureAudioQueueTapped(AudioQueueRef inAQ) {
     memset(&processingFormat, 0, sizeof(processingFormat));
     AudioQueueProcessingTapRef tap = NULL;
 
+    // Per-stream DSP instance handed to the tap as its client data (allocated here, off the RT thread).
+    ReverbDSP *dsp = DSPCreateInstance();
+    if (!dsp) return;
+
     // Call AudioQueueProcessingTapNew directly as a client of AudioToolbox
     OSStatus err = AudioQueueProcessingTapNew(
         inAQ,
         MyAudioQueueProcessingTapCallback,
-        (void *)inAQ,
+        (void *)dsp,
         kAudioQueueProcessingTap_PreEffects,
         &maxFrames,
         &processingFormat,
@@ -619,11 +800,15 @@ static void EnsureAudioQueueTapped(AudioQueueRef inAQ) {
                 g_trackedAQs[i].aq = inAQ;
                 g_trackedAQs[i].tap = tap;
                 g_trackedAQs[i].format = processingFormat;
+                g_trackedAQs[i].dsp = dsp;
                 g_trackedAQs[i].active = true;
                 break;
             }
         }
         pthread_mutex_unlock(&g_aqMutex);
+        // If all slots are full, the instance stays bound to the live tap and is never freed (rare overflow).
+    } else {
+        DSPDestroyInstance(dsp);
     }
 }
 
@@ -645,6 +830,7 @@ static OSStatus MyAudioQueueStart(AudioQueueRef inAQ, const AudioTimeStamp *inSt
 }
 
 static OSStatus MyAudioQueueDispose(AudioQueueRef inAQ, Boolean inImmediate) {
+    ReverbDSP *dspToFree = NULL;
     if (inAQ) {
         RemoveFNFAudioQueue(inAQ);
         pthread_mutex_lock(&g_aqMutex);
@@ -653,11 +839,20 @@ static OSStatus MyAudioQueueDispose(AudioQueueRef inAQ, Boolean inImmediate) {
                 if (g_trackedAQs[i].tap) {
                     AudioQueueProcessingTapDispose(g_trackedAQs[i].tap);
                 }
+                dspToFree = g_trackedAQs[i].dsp;
                 memset(&g_trackedAQs[i], 0, sizeof(TrackedAQ));
                 break;
             }
         }
         pthread_mutex_unlock(&g_aqMutex);
+    }
+    if (dspToFree) {
+        // Deferred free: Apple doesn't document whether tap disposal waits for an in-flight render
+        // callback, so give any straggling callback time to finish before releasing its state.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            DSPDestroyInstance(dspToFree);
+        });
     }
 
     if (real_AudioQueueDispose) {
@@ -675,6 +870,14 @@ static void (*orig_FNF_removeAudioQueue)(id, SEL) = NULL;
 static void (*orig_FNF_tapCallback)(id, SEL, AudioQueueProcessingTapRef, UInt32, AudioBufferList *, UInt32) = NULL;
 
 static void swizzled_FNF_createAudioQueue(id self, SEL _cmd) {
+    // Fresh per-stream DSP for this wrapper's new queue, attached BEFORE the queue exists so the first
+    // render callback already has it. Replacing an old holder frees the previous stream's state.
+    ReverbDSP *dsp = DSPCreateInstance();
+    if (dsp) {
+        IGReverbDSPHolder *holder = [[IGReverbDSPHolder alloc] init];
+        holder.dsp = dsp;
+        objc_setAssociatedObject(self, &kFNFDSPKey, holder, OBJC_ASSOCIATION_RETAIN);  // atomic: safe vs RT reads
+    }
     s_inFNFCreateAudioQueue = true;
     if (orig_FNF_createAudioQueue) {
         orig_FNF_createAudioQueue(self, _cmd);
@@ -686,6 +889,8 @@ static void swizzled_FNF_removeAudioQueue(id self, SEL _cmd) {
     if (orig_FNF_removeAudioQueue) {
         orig_FNF_removeAudioQueue(self, _cmd);
     }
+    // Release this stream's DSP state (a render callback still holding a strong ref keeps it alive).
+    objc_setAssociatedObject(self, &kFNFDSPKey, nil, OBJC_ASSOCIATION_RETAIN);
 }
 
 static void swizzled_FNF_tapCallback(id self, SEL _cmd, AudioQueueProcessingTapRef tap, UInt32 sourceFlags, AudioBufferList *ioData, UInt32 numFrames) {
@@ -693,7 +898,14 @@ static void swizzled_FNF_tapCallback(id self, SEL _cmd, AudioQueueProcessingTapR
         orig_FNF_tapCallback(self, _cmd, tap, sourceFlags, ioData, numFrames);
     }
     if (g_dsp.enabled && ioData != NULL && numFrames > 0) {
-        ProcessAudioBufferList(&g_dsp, numFrames, ioData);
+        @autoreleasepool {
+            // Strong local keeps the holder (and its instance) alive for this whole buffer.
+            IGReverbDSPHolder *holder = objc_getAssociatedObject(self, &kFNFDSPKey);
+            ReverbDSP *dsp = holder.dsp;
+            if (dsp) {
+                DSPProcess(dsp, numFrames, ioData);
+            }
+        }
     }
 }
 
@@ -744,12 +956,24 @@ static void MyMTAudioProcessingTapProcessCallback(
         err = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, NULL, numberFramesOut);
     }
 
-    if (err == noErr && bufferListInOut != NULL && g_dsp.enabled) {
+    ReverbDSP *dsp = (ReverbDSP *)MTAudioProcessingTapGetStorage(tap);  // per-tap instance (MyMTTapInit)
+    if (dsp && err == noErr && bufferListInOut != NULL && g_dsp.enabled) {
         CMItemCount frames = (numberFramesOut != NULL) ? *numberFramesOut : numberFrames;
         if (frames > 0 && bufferListInOut->mNumberBuffers > 0 && bufferListInOut->mBuffers[0].mData != NULL) {
-            ProcessAudioBufferList(&g_dsp, (UInt32)frames, bufferListInOut);
+            DSPProcess(dsp, (UInt32)frames, bufferListInOut);
         }
     }
+}
+
+// MTAudioProcessingTap lifecycle: allocate the per-tap DSP when the tap is created, free it when the tap
+// is finalized (no process callbacks run after finalize).
+static void MyMTTapInit(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
+    *tapStorageOut = DSPCreateInstance();
+}
+
+static void MyMTTapFinalize(MTAudioProcessingTapRef tap) {
+    ReverbDSP *dsp = (ReverbDSP *)MTAudioProcessingTapGetStorage(tap);
+    DSPDestroyInstance(dsp);
 }
 
 static void AttachAudioMixToPlayerItem(AVPlayerItem *item) {
@@ -764,6 +988,8 @@ static void AttachAudioMixToPlayerItem(AVPlayerItem *item) {
     MTAudioProcessingTapCallbacks callbacks;
     memset(&callbacks, 0, sizeof(callbacks));
     callbacks.version = 0;
+    callbacks.init = MyMTTapInit;
+    callbacks.finalize = MyMTTapFinalize;
     callbacks.process = MyMTAudioProcessingTapProcessCallback;
 
     MTAudioProcessingTapRef tap = NULL;
@@ -1135,7 +1361,7 @@ float InstagramReverb_GetRoomSize(void) {
 void InstagramReverb_ResetDefaults(void) {
     InstagramReverb_SetPitch(-0.4f);
     InstagramReverb_SetRoomSize(0.65f);
-    InstagramReverb_SetWetDry(0.42f, 0.58f);
+    InstagramReverb_SetWetDry(0.35f, 0.65f);
     InstagramReverb_SetEnabled(true);
 }
 
@@ -1157,7 +1383,7 @@ static void InstagramReverbInit(void) {
 
     // NSSetUncaughtExceptionHandler(&UncaughtExceptionHandler);
 
-    // 2. Initialize Persistent File Logger in Documents/
+    // 2. Initialize Persistent Paths and Sanitize Tweak Logs (Zero Uncapped Leaks)
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *docDir = paths.firstObject;
     if (docDir) {
@@ -1165,7 +1391,7 @@ static void InstagramReverbInit(void) {
         NSString *crashPath = [docDir stringByAppendingPathComponent:@"InstagramReverb_crash.log"];
         snprintf(g_logFilePath, sizeof(g_logFilePath), "%s", [logPath UTF8String]);
         snprintf(g_crashFilePath, sizeof(g_crashFilePath), "%s", [crashPath UTF8String]);
-        g_logFile = fopen(g_logFilePath, "a");
+        SanitizeTweakLogs();
     }
 
     // IGLog("==================================================================");
@@ -1189,11 +1415,11 @@ static void InstagramReverbInit(void) {
 
     g_dsp.roomSize = 0.65f;
     g_dsp.damping = 0.25f;
-    g_dsp.wet = 0.42f;
-    g_dsp.dry = 0.58f;
+    g_dsp.wet = 0.35f;
+    g_dsp.dry = 0.65f;
     g_dsp.targetRoomSize = 0.65f;
-    g_dsp.targetWet = 0.42f;
-    g_dsp.targetDry = 0.58f;
+    g_dsp.targetWet = 0.35f;
+    g_dsp.targetDry = 0.65f;
 
     g_dsp.semitones = -0.4f;
     g_dsp.targetSemitones = -0.4f;
@@ -1204,6 +1430,7 @@ static void InstagramReverbInit(void) {
     g_dsp.enabled = true;
 
     // 4. Install all interception hooks across all 5 tiers
+    InitHannTable();  // must precede any audio processing (pitch-shifter crossfade table)
     InstallAllInterceptionHooks();
 
     // 5. Initialize Automatic Wi-Fi Spoofing Engine (forces 1080p Reels streaming)
