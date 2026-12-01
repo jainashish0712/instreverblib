@@ -21,6 +21,8 @@
 #import "fishhook.h"
 #import "InstagramDash1440p.h"
 #import "InstagramWifiSpoofer.h"
+#import "InstagramReverb.h"   // [PROF] reverb DSP load readout
+#import "InstagramHighResImages.h"   // [PROF] image-mode hook counters
 
 NSString * const kInstagramDash1440pStateDidChangeNotification = @"kInstagramDash1440pStateDidChangeNotification";
 
@@ -67,8 +69,13 @@ static NSString *ProfSummaryString(void) {
     long long sc = g_profSelectCalls.load(), st = g_profSelectTicks.load();
     long long swy = g_profSwDecYes.load(), swn = g_profSwDecNo.load();
     long long vt = g_profVTCalls.load(), vte = g_profVTErr.load();
+    double revPct = 0.0, revMs = 0.0;
+    int revStreams = 0;
+    InstagramReverb_GetDSPLoad(&revPct, &revMs, &revStreams);  // reverb first: HUD truncates the tail
     return [NSString stringWithFormat:
-        @"[PROF] select=%lld / %.0fms (%.3f ms/call)  swDec yes=%lld no=%lld  VT=%lld err=%lld",
+        @"[PROF] %@  rev=%.2f%% (%.0fms) streams=%d  select=%lld / %.0fms (%.3f ms/call)  swDec yes=%lld no=%lld  VT=%lld err=%lld",
+        InstagramHighResImages_GetStatsString(),   // first: HUD truncates the tail
+        revPct, revMs, revStreams,
         sc, ProfTicksToMs(st), sc ? ProfTicksToMs(st) / (double)sc : 0.0,
         swy, swn, vt, vte];
 }
@@ -733,9 +740,22 @@ static const char kDashTargetRepKey = 0;
 @property (nonatomic, assign) InstagramDash1440pMode mode;
 @property (nonatomic, strong) id targetRep;
 @property (nonatomic, strong) NSArray *representations;  // == @[ targetRep ]
+@property (nonatomic, assign) BOOL chosenIs1440p;        // YES only when targetRep is a true 1440p rep
 @end
 @implementation InstagramDashPlaylistCacheEntry
 @end
+
+// YES if any element is a live DASH representation (class name contains "Live", e.g.
+// FNFDashLiveRepresentation). Live/stitch content must not be force-overridden — FNF's live ABR
+// expects a quality-selection wrapper, and returning our raw representation crashes it with
+// "-[FNFDashLiveRepresentation selectedRepresentation]: unrecognized selector" (autopsy #4).
+static BOOL ContainsLiveRepresentation(NSArray *reps) {
+    for (id r in reps) {
+        const char *cls = object_getClassName(r);
+        if (cls && strstr(cls, "Live") != NULL) return YES;
+    }
+    return NO;
+}
 
 // Returns the memoized entry for `owner` (a playlist or a representations array),
 // populating it from `origReps` on a miss. Never re-queries the owner — the caller
@@ -752,6 +772,11 @@ static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *orig
     if (!origReps || ![origReps isKindOfClass:[NSArray class]] || origReps.count == 0) {
         return entry;  // cannot (re)populate; return stale entry or nil
     }
+    // Hands off live/stitch content (stories, live): forcing our raw rep crashes FNF's live ABR
+    // (-[FNFDashLiveRepresentation selectedRepresentation]: unrecognized selector). Let FNF handle it.
+    if (ContainsLiveRepresentation(origReps)) {
+        return nil;
+    }
     id chosen = SelectTargetRepresentation(origReps, isPrefetch);  // the one scan per (owner, mode)
     if (!chosen) {
         return entry;
@@ -760,6 +785,14 @@ static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *orig
     entry.mode = mode;
     entry.targetRep = chosen;
     entry.representations = @[ chosen ];
+    // Only reels that genuinely got a 1440p rep give up fast-start (forced 1440p first segment);
+    // every other reel keeps its stock low first segment (instant start) while the ABR hook still
+    // climbs it to our target for sustained playback.
+    CGSize csz = GetRepresentationPixelDimensions(chosen);
+    entry.chosenIs1440p = IsRepresentation1440p(csz.width, csz.height, GetRepresentationId(chosen),
+                                                GetRepresentationEncodingTag(chosen),
+                                                GetRepresentationQualityLabel(chosen),
+                                                GetRepresentationBitrate(chosen));
     objc_setAssociatedObject(owner, &kDashTargetRepKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return entry;
 }
@@ -1021,10 +1054,10 @@ static NSArray * Hook_Playlist_RepresentationsForTrack(id self, SEL _cmd, NSInte
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO);
-    if (entry && entry.representations) {
-        return entry.representations;
+    if (entry && entry.chosenIs1440p && entry.representations) {
+        return entry.representations;  // collapse to 1440p only for true-1440p reels
     }
-    return origReps;
+    return origReps;  // non-1440p reel: keep full list so the player can fast-start on a low rep
 }
 
 // Hook for FNFDashPlaylist allRepresentationsForTrack:
@@ -1040,10 +1073,10 @@ static NSArray * Hook_Playlist_AllRepresentationsForTrack(id self, SEL _cmd, NSI
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO);
-    if (entry && entry.representations) {
-        return entry.representations;
+    if (entry && entry.chosenIs1440p && entry.representations) {
+        return entry.representations;  // collapse to 1440p only for true-1440p reels
     }
-    return origReps;
+    return origReps;  // non-1440p reel: keep full list so the player can fast-start on a low rep
 }
 
 // Hook for FNFDashPlaylist _representationsForVideoTrack
@@ -1059,10 +1092,10 @@ static NSArray * Hook_Playlist_RepresentationsForVideoTrack(id self, SEL _cmd) {
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, YES);
-    if (entry && entry.representations) {
-        return entry.representations;
+    if (entry && entry.chosenIs1440p && entry.representations) {
+        return entry.representations;  // collapse to 1440p only for true-1440p reels
     }
-    return origReps;
+    return origReps;  // non-1440p reel: keep full list so the player can fast-start on a low rep
 }
 
 // Hook for FNFDashPlaylist defaultRepresentationForTrack:
@@ -1083,7 +1116,9 @@ static id Hook_Playlist_DefaultRepresentationForTrack(id self, SEL _cmd, NSInteg
         }
         if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
             InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES);
-            if (entry && entry.targetRep) {
+            // Force Chunk 0 only for true-1440p reels. Non-1440p reels keep the stock low first
+            // segment (instant start); the ABR hook still climbs them to our target afterwards.
+            if (entry && entry.chosenIs1440p && entry.targetRep) {
                 DashLog(@"[FNFDashPlaylist] defaultRepresentationForTrack:0 (Video) forced: %@", entry.targetRep);
                 return entry.targetRep;
             }
@@ -1109,8 +1144,8 @@ static void Hook_Playlist_SetDefaultRepresentationTrack(id self, SEL _cmd, id re
         }
         if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
             InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES);
-            if (entry && entry.targetRep) {
-                rep = entry.targetRep;
+            if (entry && entry.chosenIs1440p && entry.targetRep) {
+                rep = entry.targetRep;  // override default rep only for true-1440p reels
             }
         }
     }
@@ -1479,6 +1514,72 @@ static void SwizzleDashClasses(void) {
     DashLog(@"1440p VP9 DASH hook registration pass finished");
 }
 
+// ============================================================================
+// Battery / Thermal Field Tracking  (TEMPORARY — remove after the 2-day track)
+// Appends a timestamped thermal state + battery level to Documents/InstagramBattery.log
+// on each thermal-state change plus a 5-minute heartbeat, so power/cooling can be tracked
+// over days without a Mac. Self-contained (no dependency on the [PROF] instrumentation).
+// ============================================================================
+
+static NSString *BatteryLogPath(void) {
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *docDir = paths.firstObject ?: NSTemporaryDirectory();
+    return [docDir stringByAppendingPathComponent:@"InstagramBattery.log"];
+}
+
+static NSString *ThermalStateName(NSProcessInfoThermalState s) {
+    switch (s) {
+        case NSProcessInfoThermalStateNominal:  return @"nominal";
+        case NSProcessInfoThermalStateFair:     return @"fair";
+        case NSProcessInfoThermalStateSerious:  return @"serious";
+        case NSProcessInfoThermalStateCritical: return @"critical";
+    }
+    return @"unknown";
+}
+
+static void BatteryLogSample(NSString *reason) {
+    @autoreleasepool {
+        NSProcessInfo *pi = [NSProcessInfo processInfo];
+        UIDevice *dev = [UIDevice currentDevice];
+        float level = dev.batteryLevel;  // -1.0 if unavailable
+        UIDeviceBatteryState bs = dev.batteryState;
+        NSString *bstate = (bs == UIDeviceBatteryStateCharging) ? @"charging" :
+                           (bs == UIDeviceBatteryStateFull)     ? @"full" :
+                           (bs == UIDeviceBatteryStateUnplugged)? @"unplugged" : @"unknown";
+        NSString *line = [NSString stringWithFormat:
+            @"%@  thermal=%@  battery=%@  state=%@  lowPower=%@  mode=%ld  [%@]\n",
+            [[NSDate date] description],
+            ThermalStateName(pi.thermalState),
+            (level >= 0.0f) ? [NSString stringWithFormat:@"%.0f%%", level * 100.0f] : @"n/a",
+            bstate,
+            pi.isLowPowerModeEnabled ? @"YES" : @"NO",
+            (long)InstagramDash1440p_GetMode(),
+            reason];
+        FILE *f = fopen(BatteryLogPath().UTF8String, "a");
+        if (f) { fputs(line.UTF8String, f); fclose(f); }
+    }
+}
+
+static void StartBatteryTracking(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [UIDevice currentDevice].batteryMonitoringEnabled = YES;
+            BatteryLogSample(@"launch");
+            [[NSNotificationCenter defaultCenter] addObserverForName:NSProcessInfoThermalStateDidChangeNotification
+                                                              object:nil
+                                                               queue:[NSOperationQueue mainQueue]
+                                                          usingBlock:^(NSNotification * _Nonnull note) {
+                BatteryLogSample(@"thermal-change");
+            }];
+            NSTimer *hb = [NSTimer timerWithTimeInterval:300.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+                BatteryLogSample(@"heartbeat");
+            }];
+            [[NSRunLoop mainRunLoop] addTimer:hb forMode:NSRunLoopCommonModes];
+        });
+    });
+}
+
 static void ApplyAllDash1440pSwizzles(void) {
     static pthread_mutex_t s_mutex = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&s_mutex);
@@ -1505,6 +1606,7 @@ void InstagramDash1440p_Init(void) {
 
         HookVTDecompressionSessionCreateOnce();
         ApplyAllDash1440pSwizzles();
+        StartBatteryTracking();   // TEMP: 2-day battery/thermal field log → Documents/InstagramBattery.log
 
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                            object:nil
