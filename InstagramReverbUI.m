@@ -19,6 +19,7 @@
 #import "InstagramReverb.h"
 #import "InstagramDash1440p.h"
 #import "InstagramWifiSpoofer.h"
+#import "InstagramHighResImages.h"
 
 // Accent Color: Vibrant Neon Green #1DB954 for maximum visibility and contrast
 #define ACCENT_COLOR [UIColor colorWithRed:(29.0f/255.0f) green:(185.0f/255.0f) blue:(84.0f/255.0f) alpha:1.0f]
@@ -656,6 +657,7 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 @property (nonatomic, strong) UIButton *resetBtn;
 @property (nonatomic, strong) UIButton *cleanCacheBtn;
 @property (nonatomic, strong) UIButton *badgesBtn;
+@property (nonatomic, strong) UIButton *imagesBtn;
 @property (nonatomic, copy) void (^closeHandler)(void);
 
 - (void)refreshValues;
@@ -774,7 +776,7 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
         _mixSlider = [[UISlider alloc] init];
         _mixSlider.minimumValue = 0.0f;
         _mixSlider.maximumValue = 1.0f;
-        _mixSlider.value = 0.42f;
+        _mixSlider.value = 0.35f;
         _mixSlider.minimumTrackTintColor = ACCENT_COLOR;
         [_mixSlider setThumbImage:thumb forState:UIControlStateNormal];
         [_mixSlider setThumbImage:thumb forState:UIControlStateHighlighted];
@@ -843,6 +845,16 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
         _badgesBtn.layer.cornerRadius = 4.5f;
         [_badgesBtn addTarget:self action:@selector(badgesTapped) forControlEvents:UIControlEventTouchUpInside];
         [_contentContainer addSubview:_badgesBtn];
+
+        _imagesBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_imagesBtn setTitle:(InstagramHighResImages_IsEnabled() ? @"Img Max" : @"Img Std") forState:UIControlStateNormal];
+        [_imagesBtn setTitleColor:(InstagramHighResImages_IsEnabled() ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
+        _imagesBtn.titleLabel.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightMedium];
+        _imagesBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+        _imagesBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.07f];
+        _imagesBtn.layer.cornerRadius = 4.5f;
+        [_imagesBtn addTarget:self action:@selector(imagesTapped) forControlEvents:UIControlEventTouchUpInside];
+        [_contentContainer addSubview:_imagesBtn];
 
         // Draggable Pan Gesture for HUD (without interfering with sliders or buttons)
         UIPanGestureRecognizer *hudPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
@@ -957,12 +969,13 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
     _roomSlider.frame = CGRectMake(pad, y, w, sliderH);
     y += sliderH + 5.0f;
 
-    // 4. Action Buttons: Reset / Clean Cache / Badges (3-up, single line, narrower; titles autoshrink)
-    CGFloat actionBtnGap = 4.0f;
-    CGFloat thirdBtnW = (w - actionBtnGap * 2.0f) / 3.0f;
-    _resetBtn.frame = CGRectMake(pad, y, thirdBtnW, 20.0f);
-    _cleanCacheBtn.frame = CGRectMake(pad + thirdBtnW + actionBtnGap, y, thirdBtnW, 20.0f);
-    _badgesBtn.frame = CGRectMake(pad + (thirdBtnW + actionBtnGap) * 2.0f, y, thirdBtnW, 20.0f);
+    // 4. Action Buttons: Reset / Clean / Badges / Images (4-up, single line; titles autoshrink)
+    CGFloat actionBtnGap = 3.0f;
+    CGFloat qBtnW = (w - actionBtnGap * 3.0f) / 4.0f;
+    _resetBtn.frame = CGRectMake(pad, y, qBtnW, 20.0f);
+    _cleanCacheBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap), y, qBtnW, 20.0f);
+    _badgesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 2.0f, y, qBtnW, 20.0f);
+    _imagesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 3.0f, y, qBtnW, 20.0f);
 }
 
 - (void)refreshValues {
@@ -1121,6 +1134,15 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
     [feedback impactOccurred];
     BOOL hidden = [[InstagramReverbHUDManager sharedManager] toggleBadges];
     [self.badgesBtn setTitle:(hidden ? @"Badges Off" : @"Badges On") forState:UIControlStateNormal];
+}
+
+- (void)imagesTapped {
+    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback impactOccurred];
+    BOOL on = !InstagramHighResImages_IsEnabled();
+    InstagramHighResImages_SetEnabled(on);
+    [self.imagesBtn setTitle:(on ? @"Img Max" : @"Img Std") forState:UIControlStateNormal];
+    [self.imagesBtn setTitleColor:(on ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
 }
 
 - (void)closeTapped {

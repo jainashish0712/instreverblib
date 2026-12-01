@@ -127,8 +127,11 @@ static void SwizzleBoth(Class cls, SEL sel, IMP newImp, IMP *origImp, const char
 // ============================================================================
 
 static void SwizzleIGNetworkInfo(void) {
+    static BOOL s_done = NO;  // idempotent: swizzle once (guarded by s_swizzleMutex in ApplyAllObjCSwizzles)
+    if (s_done) return;
     Class cls = objc_getClass("IGNetworkInfo");
     if (!cls) return;
+    s_done = YES;
 
     SwizzleBoth(cls, sel_registerName("isOnWifiNetwork"), (IMP)Hook_ReturnYES, NULL, "B@:");
     SwizzleBoth(cls, sel_registerName("isOnWifi"), (IMP)Hook_ReturnYES, NULL, "B@:");
@@ -144,8 +147,11 @@ static void SwizzleIGNetworkInfo(void) {
 }
 
 static void SwizzleFBReachabilityAnnouncer(void) {
+    static BOOL s_done = NO;  // idempotent: swizzle once
+    if (s_done) return;
     Class cls = objc_getClass("FBReachabilityAnnouncer");
     if (!cls) return;
+    s_done = YES;
 
     SwizzleBoth(cls, sel_registerName("currentReachabilityState"), (IMP)Hook_ReturnReachabilityWiFi, NULL, "q@:");
     SwizzleBoth(cls, sel_registerName("reachabilityState"), (IMP)Hook_ReturnReachabilityWiFi, NULL, "q@:");
@@ -159,8 +165,11 @@ static void SwizzleFBReachabilityAnnouncer(void) {
 }
 
 static void SwizzleMETANetworkReachabilityMonitor(void) {
+    static BOOL s_done = NO;  // idempotent: swizzle once
+    if (s_done) return;
     Class cls = objc_getClass("METANetworkReachabilityMonitor");
     if (!cls) return;
+    s_done = YES;
 
     SwizzleBoth(cls, sel_registerName("currentReachabilityState"), (IMP)Hook_ReturnReachabilityWiFi, NULL, "q@:");
     SwizzleBoth(cls, sel_registerName("reachabilityState"), (IMP)Hook_ReturnReachabilityWiFi, NULL, "q@:");
@@ -180,9 +189,12 @@ static void SwizzleBandwidthEstimators(void) {
         "IGNetworkSpeedManager"
     };
 
+    static BOOL s_done[sizeof(classNames) / sizeof(classNames[0])];  // per-class: swizzle once
     for (size_t i = 0; i < sizeof(classNames) / sizeof(classNames[0]); i++) {
+        if (s_done[i]) continue;
         Class cls = objc_getClass(classNames[i]);
         if (!cls) continue;
+        s_done[i] = YES;
 
         SwizzleBoth(cls, sel_registerName("estimatedBandwidthInKilobytesPerSecond"), (IMP)Hook_ReturnBandwidthHighDouble, NULL, "d@:");
         SwizzleBoth(cls, sel_registerName("aiq_estimatedBandwidthInKilobytesPerSecond"), (IMP)Hook_ReturnBandwidthHighDouble, NULL, "d@:");
@@ -196,6 +208,11 @@ static void SwizzleBandwidthEstimators(void) {
     }
 }
 
+// Idempotent: each Swizzle* function hooks its class once and then returns immediately. This matters
+// because ImageLoadedCallback runs this for EVERY image dyld loads (hundreds at launch, dozens when the
+// keyboard/text-prediction stack lazily loads on first typing). Previously every pass re-ran ~160
+// class_addMethod/method_setImplementation calls (runtime lock + method-cache flush each) on the loading
+// thread — the cause of the 2–4 s freeze on the first search keystroke and extra launch time.
 static void ApplyAllObjCSwizzles(void) {
     static pthread_mutex_t s_swizzleMutex = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&s_swizzleMutex);
@@ -428,6 +445,8 @@ static void PatchWifiGOTPointersInAllImages(void *target_func, void *replacement
 // C Function Interception Installation
 // ============================================================================
 
+static void PatchAllWifiGOTEntries(void);
+
 static void InstallCFunctionHooks(void) {
     // 1. Resolve real pointers directly from system libraries
     void *scHandle = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_NOW | RTLD_GLOBAL);
@@ -482,6 +501,13 @@ static void InstallCFunctionHooks(void) {
     rebind_symbols(rebs, sizeof(rebs) / sizeof(rebs[0]));
 
     // 3. Direct GOT Scanner to patch any chained fixup GOT pointers
+    PatchAllWifiGOTEntries();
+}
+
+// Re-runnable GOT pass (idempotent: already-patched slots no longer equal the target, so they're skipped).
+// Kept separate so the didFinishLaunching re-check can repeat ONLY this — calling rebind_symbols again
+// would append a duplicate rebinding list to fishhook, which then scans every future image against both.
+static void PatchAllWifiGOTEntries(void) {
     if (orig_SCNetworkReachabilityGetFlags) {
         PatchWifiGOTPointersInAllImages((void *)orig_SCNetworkReachabilityGetFlags, (void *)My_SCNetworkReachabilityGetFlags, "SCNetworkReachabilityGetFlags");
     }
@@ -533,8 +559,8 @@ void InstagramWifiSpoofer_Init(void) {
                                                           object:nil
                                                            queue:[NSOperationQueue mainQueue]
                                                       usingBlock:^(NSNotification * _Nonnull note) {
-            ApplyAllObjCSwizzles();
-            InstallCFunctionHooks();
+            ApplyAllObjCSwizzles();      // cheap now (idempotent)
+            PatchAllWifiGOTEntries();    // GOT re-check only; never rebind_symbols twice
         }];
 
         // Delayed check for lazy ABR singletons

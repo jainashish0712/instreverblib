@@ -31,6 +31,10 @@ float InstagramReverb_GetRoomSize(void);
 // Reset all parameters to studio defaults
 void InstagramReverb_ResetDefaults(void);
 
+// [PROF] TEMPORARY — reverb DSP load: % of one core since the first processed buffer, total DSP ms,
+// and the number of live per-stream DSP instances. Remove with the rest of the profiling.
+void InstagramReverb_GetDSPLoad(double *percentOfOneCore, double *totalMs, int *liveStreams);
+
 #ifdef __cplusplus
 }
 #endif
