@@ -22,7 +22,8 @@
 #import "InstagramDash1440p.h"
 #import "InstagramWifiSpoofer.h"
 #import "InstagramReverb.h"   // [PROF] reverb DSP load readout
-#import "InstagramHighResImages.h"   // [PROF] image-mode hook counters
+// [PARKED: high-res image "Img Max" mode — held for future, do not compile into main dylib]
+// #import "InstagramHighResImages.h"
 
 NSString * const kInstagramDash1440pStateDidChangeNotification = @"kInstagramDash1440pStateDidChangeNotification";
 
@@ -73,8 +74,7 @@ static NSString *ProfSummaryString(void) {
     int revStreams = 0;
     InstagramReverb_GetDSPLoad(&revPct, &revMs, &revStreams);  // reverb first: HUD truncates the tail
     return [NSString stringWithFormat:
-        @"[PROF] %@  rev=%.2f%% (%.0fms) streams=%d  select=%lld / %.0fms (%.3f ms/call)  swDec yes=%lld no=%lld  VT=%lld err=%lld",
-        InstagramHighResImages_GetStatsString(),   // first: HUD truncates the tail
+        @"[PROF] rev=%.2f%% (%.0fms) streams=%d  select=%lld / %.0fms (%.3f ms/call)  swDec yes=%lld no=%lld  VT=%lld err=%lld",
         revPct, revMs, revStreams,
         sc, ProfTicksToMs(st), sc ? ProfTicksToMs(st) / (double)sc : 0.0,
         swy, swn, vt, vte];
