@@ -41,6 +41,7 @@ jobs:
           fetch-depth: 0
 
       - name: Compile InstagramReverb.dylib
+        id: compile
         run: |
           chmod +x build.sh
           ./build.sh
@@ -55,12 +56,12 @@ jobs:
           git tag -f latest HEAD
           git push origin -f tag latest
           gh release delete latest --yes || true
-          gh release create latest InstagramReverb.dylib \
+          gh release create latest "${{ steps.compile.outputs.dylib }}" \
             --title "Latest Development Build" \
-            --notes "Continuous build of InstagramReverb.dylib (raw uncompressed binary for LiveContainer)."
+            --notes "Continuous build of ${{ steps.compile.outputs.dylib }} (raw uncompressed binary for LiveContainer)."
 
       - name: Upload Dylib Artifact (Fallback)
         uses: actions/upload-artifact@v4
         with:
-          name: InstagramReverb.dylib
-          path: InstagramReverb.dylib
+          name: ${{ steps.compile.outputs.dylib }}
+          path: ${{ steps.compile.outputs.dylib }}
