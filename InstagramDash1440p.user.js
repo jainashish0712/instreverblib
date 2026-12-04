@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         InstagramDash1440p
 // @namespace    com.instagramreverb.dash1440p
-// @version      3.0.0
-// @description  Forces Instagram web Reels/feed video to 1440p (fallback: highest-bitrate 1080p, never 720p when better exists). Same 3 modes and selection rules as the iOS tweak (InstagramDash1440p.mm).
+// @version      3.2.0
+// @description  Forces Instagram web Reels/feed video to 1440p (fallback: highest-bitrate 1080p, never 720p when better exists), plus a Lowest/Data-Saver mode for weak networks. Selection rules mirror the iOS tweak (InstagramDash1440p.mm).
 // @author       InstagramReverb
 // @match        https://www.instagram.com/*
 // @match        https://instagram.com/*
@@ -37,16 +37,18 @@
     // ============================================================================
     const MODE_MAX_RESOLUTION = 0; // 1440p priority, highest-bitrate 1080p fallback, no 720p
     const MODE_CAP_1080P      = 1; // best <= 1080p, no 720p when 1080p exists (web has no cellular spoof)
-    const MODE_DISABLED       = 2; // untouched: Instagram's native ABR
+    const MODE_LOWEST         = 2; // data saver: lock to the LOWEST rendition (web analog of iOS Cellular-Low-Start, for weak networks)
+    const MODE_DISABLED       = 3; // untouched: Instagram's native ABR
 
     const MODE_NAMES = {
         [MODE_MAX_RESOLUTION]: 'Max Resolution (1440p / 1080p, No 720p)',
         [MODE_CAP_1080P]:      '1080p Cap (No 720p)',
+        [MODE_LOWEST]:         'Lowest (Data Saver)',
         [MODE_DISABLED]:       'Disabled (Instagram Default)',
     };
 
-    // New key: v2 stored 0/1/2 with different meanings (WiFi / Always-1440p / Disabled).
-    const STORAGE_KEY = 'InstagramDash1440p_mode_v3';
+    // Bumped to v4: value 2 changed meaning (was Disabled, now Lowest/Data-Saver), so old stored modes aren't misread.
+    const STORAGE_KEY = 'InstagramDash1440p_mode_v4';
     const HUD_POS_KEY = 'InstagramDash1440p_hud_pos';
 
     function getStoredValue(key, defaultVal) {
@@ -72,7 +74,7 @@
     // State & telemetry
     // ============================================================================
     let g_mode = parseInt(getStoredValue(STORAGE_KEY, MODE_MAX_RESOLUTION), 10);
-    if (isNaN(g_mode) || g_mode < 0 || g_mode > 2) g_mode = MODE_MAX_RESOLUTION;
+    if (isNaN(g_mode) || g_mode < 0 || g_mode > 3) g_mode = MODE_MAX_RESOLUTION;
 
     let g_isActual1440p     = false;
     let g_currentQuality    = '—';
@@ -89,7 +91,7 @@
     }
 
     function cycleMode() {
-        const next = (g_mode + 1) % 3;
+        const next = (g_mode + 1) % 4;
         setMode(next);
         return next;
     }
@@ -159,6 +161,7 @@
         let rep1080p = null, bw1080 = -1;
         let repUnder = null, pxUnder = -1, bwUnder = -1;
         let repHigh  = null, pxHigh  = -1, bwHigh  = -1;
+        let repLow   = null, pxLow   = Infinity, bwLow = Infinity;
 
         for (const r of pool) {
             const w = r.width || 0, h = r.height || 0, bw = r.bandwidth || 0, px = w * h;
@@ -169,8 +172,10 @@
             if (is1080 && (!rep1080p || bw > bw1080)) { rep1080p = r; bw1080 = bw; }
             if (!is1440 && (px > pxUnder || (px === pxUnder && bw > bwUnder))) { repUnder = r; pxUnder = px; bwUnder = bw; }
             if (px > pxHigh || (px === pxHigh && bw > bwHigh)) { repHigh = r; pxHigh = px; bwHigh = bw; }
+            if (px > 0 && (px < pxLow || (px === pxLow && bw < bwLow))) { repLow = r; pxLow = px; bwLow = bw; }
         }
 
+        if (g_mode === MODE_LOWEST)   return repLow || pool[0];               // data saver: smallest rendition
         if (g_mode === MODE_CAP_1080P) return rep1080p || repUnder || rep1440p || pool[0];
         return rep1440p || rep1080p || repUnder || repHigh || pool[0];
     }
@@ -254,19 +259,19 @@
         }
     }
 
-    // Progressive fallback list: move the selected rendition to the front (respects the mode), rest unchanged.
-    function reorderVideoVersions(list) {
+    // Progressive video list (Stories + the Reels fallback path). Hard-lock it to the chosen rendition —
+    // same philosophy as the DASH manifest pruning above — so the player CANNOT fall back to a lower one.
+    // In Max mode the chosen rep is the highest available, giving guaranteed-max Stories. Keeps the array
+    // in place (length 1). Note: this removes the lower-res fallbacks; all URLs come from the same fresh
+    // response, so the top one is normally valid.
+    function pruneVideoVersions(list) {
         const cands = list.map(v => ({
             ref: v, width: +(v && v.width) || 0, height: +(v && v.height) || 0,
             bandwidth: 0, id: (v && v.id) || '', label: '', codecs: '', mime: 'video/mp4',
         }));
         const chosen = selectTargetRepresentation(cands);
         if (!chosen) return;
-        const idx = list.indexOf(chosen.ref);
-        if (idx > 0) {
-            list.splice(idx, 1);
-            list.unshift(chosen.ref);
-        }
+        if (list.length > 1) list.splice(0, list.length, chosen.ref);
     }
 
     // Walks an already-parsed object in place. Never re-serializes JSON (no big-integer ID damage).
@@ -283,7 +288,7 @@
                 if ((key === 'video_dash_manifest' || key === 'dash_manifest') && typeof val === 'string') {
                     obj[key] = pruneManifestXml(val);
                 } else if (key === 'video_versions' && Array.isArray(val) && val.length > 1) {
-                    reorderVideoVersions(val);
+                    pruneVideoVersions(val);
                 } else if (typeof val === 'object') {
                     pruneObjectManifests(val);
                 }
@@ -443,7 +448,7 @@
 
         hudEl = document.createElement('div');
         hudEl.id = 'ig-dash-1440p-hud';
-        hudEl.title = 'InstagramDash1440p\n• Click the mode line or ⚙️ to cycle: Max Resolution → 1080p Cap → Disabled\n' +
+        hudEl.title = 'InstagramDash1440p\n• Click the mode line or ⚙️ to cycle: Max Resolution → 1080p Cap → Lowest → Disabled\n' +
                       '• Quality shows the ACTUALLY playing video\n• Mode changes apply to videos loaded afterwards\n• Drag to reposition';
 
         const savedPos = getStoredValue(HUD_POS_KEY, { top: 12, right: 14 });
@@ -562,6 +567,7 @@
         GM_registerMenuCommand('🎬 Cycle 1440p Mode', cycleMode);
         GM_registerMenuCommand('⚡ Max Resolution (1440p / 1080p)', () => setMode(MODE_MAX_RESOLUTION));
         GM_registerMenuCommand('📶 1080p Cap', () => setMode(MODE_CAP_1080P));
+        GM_registerMenuCommand('🪫 Lowest (Data Saver)', () => setMode(MODE_LOWEST));
         GM_registerMenuCommand('❌ Disabled (IG Default)', () => setMode(MODE_DISABLED));
         GM_registerMenuCommand('👁️ Toggle HUD Visibility', () => {
             if (hudEl) hudEl.style.display = hudEl.style.display === 'none' ? 'block' : 'none';
@@ -587,6 +593,7 @@
         pruneObjectManifests,
         MODE_MAX_RESOLUTION,
         MODE_CAP_1080P,
+        MODE_LOWEST,
         MODE_DISABLED,
     };
     try {

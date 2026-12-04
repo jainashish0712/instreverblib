@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -e
 
-echo "Building InstagramReverb.dylib for arm64 iOS..."
+# Name the output <repo>_<short-commit>.dylib so each test build is identifiable at a glance.
+COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "nogit")
+REPO=$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")
+OUT="${REPO}_${COMMIT}.dylib"
+
+echo "Building $OUT for arm64 iOS..."
 
 SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo "")
 
@@ -14,14 +19,19 @@ if [ -n "$SDK_PATH" ]; then
         $FRAMEWORKS \
         -O3 -fobjc-arc \
         fishhook.c InstagramReverb.m InstagramReverbUI.m InstagramWifiSpoofer.m InstagramDash1440p.mm -lc++ \
-        -o InstagramReverb.dylib
+        -o "$OUT"
 else
     echo "Using direct clang..."
     clang -dynamiclib -target arm64-apple-ios14.0 \
         $FRAMEWORKS \
         -O3 -fobjc-arc \
         fishhook.c InstagramReverb.m InstagramReverbUI.m InstagramWifiSpoofer.m InstagramDash1440p.mm -lc++ \
-        -o InstagramReverb.dylib
+        -o "$OUT"
 fi
 
-echo "Successfully built InstagramReverb.dylib!"
+echo "Successfully built $OUT!"
+
+# Hand the final name to the GitHub Actions step (so the release/artifact use it). No-op when run locally.
+if [ -n "$GITHUB_OUTPUT" ]; then
+    echo "dylib=$OUT" >> "$GITHUB_OUTPUT"
+fi

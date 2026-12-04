@@ -28,6 +28,9 @@
 NSString * const kInstagramDash1440pStateDidChangeNotification = @"kInstagramDash1440pStateDidChangeNotification";
 
 static InstagramDash1440pMode g_dashMode = InstagramDash1440pMode_MaxResolution;
+// Cached REAL (un-spoofed) network type. true = cellular. Refreshed at launch and on every foreground.
+// In the default Max-Resolution mode we enforce 1440p only on Wi-Fi and leave cellular untouched.
+static std::atomic<bool> g_isCellular{false};
 static BOOL g_isActual1440p = NO;
 static NSString *g_currentQuality = @"1440p";
 static NSString *g_currentResolution = @"";
@@ -57,6 +60,10 @@ static std::atomic<long long> g_profSwDecNo{0};
 static std::atomic<long long> g_profVTCalls{0};
 static std::atomic<long long> g_profVTErr{0};
 
+// [STORY] progressive-path counters: prog = times the SD/HD gate was queried, hdForced = times we forced HD.
+static std::atomic<long long> g_storyProg{0};
+static std::atomic<long long> g_storyHDForced{0};
+
 static mach_timebase_info_data_t g_profTB = {0, 0};
 static inline uint64_t ProfTicks(void) {
     if (g_profTB.denom == 0) mach_timebase_info(&g_profTB);
@@ -74,10 +81,11 @@ static NSString *ProfSummaryString(void) {
     int revStreams = 0;
     InstagramReverb_GetDSPLoad(&revPct, &revMs, &revStreams);  // reverb first: HUD truncates the tail
     return [NSString stringWithFormat:
-        @"[PROF] rev=%.2f%% (%.0fms) streams=%d  select=%lld / %.0fms (%.3f ms/call)  swDec yes=%lld no=%lld  VT=%lld err=%lld",
+        @"[PROF] rev=%.2f%% (%.0fms) streams=%d  select=%lld / %.0fms (%.3f ms/call)  swDec yes=%lld no=%lld  VT=%lld err=%lld  [STORY] prog=%lld hdForced=%lld",
         revPct, revMs, revStreams,
         sc, ProfTicksToMs(st), sc ? ProfTicksToMs(st) / (double)sc : 0.0,
-        swy, swn, vt, vte];
+        swy, swn, vt, vte,
+        g_storyProg.load(), g_storyHDForced.load()];
 }
 
 static void ProfFlushIfDue(void) {
@@ -111,6 +119,18 @@ InstagramDash1440pMode InstagramDash1440p_GetMode(void) {
     return mode;
 }
 
+// Whether the Wi-Fi spoofer should be active. Kept separate from IsEnabled(): Cellular-Low-Start is
+// "enabled" on cellular yet must NOT spoof (we want Instagram to see the real cellular link).
+static BOOL ShouldSpoofWifi(void) {
+    switch (InstagramDash1440p_GetMode()) {
+        case InstagramDash1440pMode_MaxResolution:      return !g_isCellular.load();  // spoof on Wi-Fi only
+        case InstagramDash1440pMode_CellularSpoof1080p: return YES;                   // its whole purpose
+        case InstagramDash1440pMode_CellularLowStart:   return NO;                    // want real cellular
+        case InstagramDash1440pMode_Disabled:
+        default:                                        return NO;
+    }
+}
+
 void InstagramDash1440p_SetMode(InstagramDash1440pMode mode) {
     if (mode < 0 || mode > InstagramDash1440pMode_Disabled) {
         mode = InstagramDash1440pMode_MaxResolution;
@@ -119,10 +139,10 @@ void InstagramDash1440p_SetMode(InstagramDash1440pMode mode) {
     g_dashMode = mode;
     pthread_mutex_unlock(&g_stateMutex);
 
-    [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)mode forKey:@"InstagramDash1440p_mode"];
+    [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)mode forKey:@"InstagramDash1440p_mode_v2"];
     [[NSUserDefaults standardUserDefaults] synchronize];
 
-    InstagramWifiSpoofer_SetEnabled(mode != InstagramDash1440pMode_Disabled);
+    InstagramWifiSpoofer_SetEnabled(ShouldSpoofWifi());  // per-mode + network aware
 
     DashLog(@"InstagramDash1440p Mode Changed: %ld (%@)", (long)mode, InstagramDash1440p_GetModeName(mode));
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -133,14 +153,14 @@ void InstagramDash1440p_SetMode(InstagramDash1440pMode mode) {
 InstagramDash1440pMode InstagramDash1440p_CycleMode(void) {
     pthread_mutex_lock(&g_stateMutex);
     InstagramDash1440pMode current = g_dashMode;
-    InstagramDash1440pMode next = (InstagramDash1440pMode)((current + 1) % 3);
+    InstagramDash1440pMode next = (InstagramDash1440pMode)((current + 1) % 4);
     g_dashMode = next;
     pthread_mutex_unlock(&g_stateMutex);
 
-    [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)next forKey:@"InstagramDash1440p_mode"];
+    [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)next forKey:@"InstagramDash1440p_mode_v2"];
     [[NSUserDefaults standardUserDefaults] synchronize];
 
-    InstagramWifiSpoofer_SetEnabled(next != InstagramDash1440pMode_Disabled);
+    InstagramWifiSpoofer_SetEnabled(ShouldSpoofWifi());  // per-mode + network aware
 
     DashLog(@"InstagramDash1440p Mode Cycled: %ld (%@)", (long)next, InstagramDash1440p_GetModeName(next));
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -155,6 +175,8 @@ NSString *InstagramDash1440p_GetModeName(InstagramDash1440pMode mode) {
             return @"Max Resolution (1440p / 1080p, No 720p)";
         case InstagramDash1440pMode_CellularSpoof1080p:
             return @"Cellular Spoofed to Wi-Fi (1080p for All)";
+        case InstagramDash1440pMode_CellularLowStart:
+            return @"Cellular Low-Start (ABR from Lowest)";
         case InstagramDash1440pMode_Disabled:
         default:
             return @"Disabled (Instagram Default)";
@@ -163,9 +185,24 @@ NSString *InstagramDash1440p_GetModeName(InstagramDash1440pMode mode) {
 
 BOOL InstagramDash1440p_IsEnabled(void) {
     pthread_mutex_lock(&g_stateMutex);
-    BOOL enabled = (g_dashMode != InstagramDash1440pMode_Disabled);
+    InstagramDash1440pMode mode = g_dashMode;
     pthread_mutex_unlock(&g_stateMutex);
-    return enabled;
+    switch (mode) {
+        // Max: force 1440p on Wi-Fi only; cellular is left untouched (stock).
+        case InstagramDash1440pMode_MaxResolution:      return !g_isCellular.load();
+        case InstagramDash1440pMode_CellularSpoof1080p: return YES;
+        // Cellular-Low-Start: act only on cellular (force lowest start, then free ABR); Wi-Fi is stock.
+        case InstagramDash1440pMode_CellularLowStart:   return g_isCellular.load();
+        case InstagramDash1440pMode_Disabled:
+        default:                                        return NO;
+    }
+}
+
+// Refresh the cached real-network type and keep the Wi-Fi spoofer in sync with the current mode/network.
+// Called at launch and on each foreground.
+static void InstagramDash1440p_RefreshNetwork(void) {
+    g_isCellular.store(InstagramWifiSpoofer_IsCellularData() ? true : false);
+    InstagramWifiSpoofer_SetEnabled(ShouldSpoofWifi());
 }
 
 void InstagramDash1440p_SetEnabled(BOOL enabled) {
@@ -625,6 +662,10 @@ static id SelectTargetRepresentation_impl(NSArray *representations, BOOL isPrefe
     uint64_t maxPixelsGeneral = 0;
     uint64_t maxBwGeneral = 0;
 
+    id repLowest = nil;
+    uint64_t minPixelsGeneral = 0;
+    uint64_t minBwGeneral = 0;
+
     for (id rep in representations) {
         if (!rep || IsAudioRepresentation(rep)) continue;
 
@@ -691,6 +732,16 @@ static id SelectTargetRepresentation_impl(NSArray *representations, BOOL isPrefe
             maxBwGeneral = bw;
             repHighest = rep;
         }
+
+        // 5. Evaluate general MIN pool (for Cellular-Low-Start: smallest first segment on weak signal)
+        if (pixels > 0 && (repLowest == nil || pixels < minPixelsGeneral)) {
+            minPixelsGeneral = pixels;
+            minBwGeneral = bw;
+            repLowest = rep;
+        } else if (pixels == minPixelsGeneral && bw < minBwGeneral) {
+            minBwGeneral = bw;
+            repLowest = rep;
+        }
     }
 
     id chosen = nil;
@@ -705,6 +756,10 @@ static id SelectTargetRepresentation_impl(NSArray *representations, BOOL isPrefe
         // Capped at 1080p to prevent excessive cellular data usage, but strictly NO 720p.
         chosen = rep1080p ?: repHighestUnder1440 ?: rep1440p ?: representations.firstObject;
         DashLog(@"[Quality Selector] Mode 2 (Cellular Spoof 1080p): Chosen=%@", chosen);
+    } else if (mode == InstagramDash1440pMode_CellularLowStart) {
+        // Mode 3: start at the LOWEST rep so playback begins instantly on weak signal; ABR climbs after.
+        chosen = repLowest ?: representations.firstObject;
+        DashLog(@"[Quality Selector] Mode 3 (Cellular Low-Start): Chosen=%@", chosen);
     } else {
         chosen = representations.firstObject;
     }
@@ -740,7 +795,6 @@ static const char kDashTargetRepKey = 0;
 @property (nonatomic, assign) InstagramDash1440pMode mode;
 @property (nonatomic, strong) id targetRep;
 @property (nonatomic, strong) NSArray *representations;  // == @[ targetRep ]
-@property (nonatomic, assign) BOOL chosenIs1440p;        // YES only when targetRep is a true 1440p rep
 @end
 @implementation InstagramDashPlaylistCacheEntry
 @end
@@ -785,14 +839,6 @@ static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *orig
     entry.mode = mode;
     entry.targetRep = chosen;
     entry.representations = @[ chosen ];
-    // Only reels that genuinely got a 1440p rep give up fast-start (forced 1440p first segment);
-    // every other reel keeps its stock low first segment (instant start) while the ABR hook still
-    // climbs it to our target for sustained playback.
-    CGSize csz = GetRepresentationPixelDimensions(chosen);
-    entry.chosenIs1440p = IsRepresentation1440p(csz.width, csz.height, GetRepresentationId(chosen),
-                                                GetRepresentationEncodingTag(chosen),
-                                                GetRepresentationQualityLabel(chosen),
-                                                GetRepresentationBitrate(chosen));
     objc_setAssociatedObject(owner, &kDashTargetRepKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return entry;
 }
@@ -910,6 +956,12 @@ static id HandleQualitySelection(id self, SEL _cmd, IMP origImp, const char *cla
         return chosen;
     }
 
+    // Cellular-Low-Start: only Chunk 0 is forced (low) elsewhere; leave ABR free so it climbs from there.
+    if (InstagramDash1440p_GetMode() == InstagramDash1440pMode_CellularLowStart) {
+        if (chosen) CacheRepresentationMetadata(chosen);
+        return chosen;
+    }
+
     // Attempt to locate candidate representations from selector instance
     NSArray *reps = nil;
     if ([self respondsToSelector:@selector(representations)]) {
@@ -1007,7 +1059,10 @@ static id (*orig_ABR_selectQualitySeqIndices)(id self, SEL _cmd, NSArray *repres
 
 static id Hook_ABR_SelectQualitySeqIndices(id self, SEL _cmd, NSArray *representations, std::vector<int> seqIndices, double bandwidth) {
     DashLog(@"[FNFDashABRQualitySelector] _selectQualityFromRepresentations:sequenceIndices:... called with %lu reps", (unsigned long)representations.count);
-    if (InstagramDash1440p_IsEnabled() && representations && [representations isKindOfClass:[NSArray class]] && representations.count > 0) {
+    // Cellular-Low-Start leaves ABR free (only Chunk 0 is forced low), so skip forcing here for that mode.
+    if (InstagramDash1440p_IsEnabled() &&
+        InstagramDash1440p_GetMode() != InstagramDash1440pMode_CellularLowStart &&
+        representations && [representations isKindOfClass:[NSArray class]] && representations.count > 0) {
         // Prefer the playlist as cache owner (stable identity, shared with the getters' cache);
         // fall back to memoizing on the representations array itself.
         id owner = nil;
@@ -1054,10 +1109,12 @@ static NSArray * Hook_Playlist_RepresentationsForTrack(id self, SEL _cmd, NSInte
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO);
-    if (entry && entry.chosenIs1440p && entry.representations) {
-        return entry.representations;  // collapse to 1440p only for true-1440p reels
+    // Collapse to the single target (quality lock) for every enabled mode EXCEPT Cellular-Low-Start,
+    // which keeps the full ladder so ABR can climb freely after its forced low start.
+    if (entry && entry.representations && entry.mode != InstagramDash1440pMode_CellularLowStart) {
+        return entry.representations;
     }
-    return origReps;  // non-1440p reel: keep full list so the player can fast-start on a low rep
+    return origReps;
 }
 
 // Hook for FNFDashPlaylist allRepresentationsForTrack:
@@ -1073,10 +1130,12 @@ static NSArray * Hook_Playlist_AllRepresentationsForTrack(id self, SEL _cmd, NSI
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO);
-    if (entry && entry.chosenIs1440p && entry.representations) {
-        return entry.representations;  // collapse to 1440p only for true-1440p reels
+    // Collapse to the single target (quality lock) for every enabled mode EXCEPT Cellular-Low-Start,
+    // which keeps the full ladder so ABR can climb freely after its forced low start.
+    if (entry && entry.representations && entry.mode != InstagramDash1440pMode_CellularLowStart) {
+        return entry.representations;
     }
-    return origReps;  // non-1440p reel: keep full list so the player can fast-start on a low rep
+    return origReps;
 }
 
 // Hook for FNFDashPlaylist _representationsForVideoTrack
@@ -1092,10 +1151,12 @@ static NSArray * Hook_Playlist_RepresentationsForVideoTrack(id self, SEL _cmd) {
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, YES);
-    if (entry && entry.chosenIs1440p && entry.representations) {
-        return entry.representations;  // collapse to 1440p only for true-1440p reels
+    // Collapse to the single target (quality lock) for every enabled mode EXCEPT Cellular-Low-Start,
+    // which keeps the full ladder so ABR can climb freely after its forced low start.
+    if (entry && entry.representations && entry.mode != InstagramDash1440pMode_CellularLowStart) {
+        return entry.representations;
     }
-    return origReps;  // non-1440p reel: keep full list so the player can fast-start on a low rep
+    return origReps;
 }
 
 // Hook for FNFDashPlaylist defaultRepresentationForTrack:
@@ -1116,9 +1177,9 @@ static id Hook_Playlist_DefaultRepresentationForTrack(id self, SEL _cmd, NSInteg
         }
         if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
             InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES);
-            // Force Chunk 0 only for true-1440p reels. Non-1440p reels keep the stock low first
-            // segment (instant start); the ABR hook still climbs them to our target afterwards.
-            if (entry && entry.chosenIs1440p && entry.targetRep) {
+            // Force Chunk 0 to the target for every enabled mode: Max/CellSpoof lock the high rep from the
+            // first segment; Cellular-Low-Start forces the lowest rep (fast start, then free ABR).
+            if (entry && entry.targetRep) {
                 DashLog(@"[FNFDashPlaylist] defaultRepresentationForTrack:0 (Video) forced: %@", entry.targetRep);
                 return entry.targetRep;
             }
@@ -1144,8 +1205,8 @@ static void Hook_Playlist_SetDefaultRepresentationTrack(id self, SEL _cmd, id re
         }
         if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
             InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES);
-            if (entry && entry.chosenIs1440p && entry.targetRep) {
-                rep = entry.targetRep;  // override default rep only for true-1440p reels
+            if (entry && entry.targetRep) {
+                rep = entry.targetRep;  // override default rep to the target for every enabled mode
             }
         }
     }
@@ -1406,6 +1467,36 @@ static void Hook_FNFVideoPlayer_PlayWithReason(id self, SEL _cmd, NSInteger reas
 }
 
 // ============================================================================
+// Stories progressive-path HD force
+// Progressive video is a two-tier SD/HD switch (no quality ladder). We force the HD tier by making
+// -[FNFPlayerAssetLoader _isProgressiveHD] return YES — but ONLY when an HD tier actually exists
+// (the loader's _videoPlaybackItem has a non-nil HDPlaybackURL), so SD-only stories never get a nil URL.
+// ============================================================================
+
+// Default ON. Read live from NSUserDefaults (registered default in the UI constructor); not a hot path.
+static BOOL StoriesMaxEnabled(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_storiesMax"];
+}
+
+static BOOL (*orig__isProgressiveHD)(id, SEL) = NULL;
+static BOOL Hook__isProgressiveHD(id self, SEL _cmd) {
+    g_storyProg.fetch_add(1);
+    ProfFlushIfDue();   // flush the [STORY] counters to the log even during story-only viewing (2s-throttled)
+    if (StoriesMaxEnabled()) {
+        Ivar iv = class_getInstanceVariable([self class], "_videoPlaybackItem");
+        id item = iv ? object_getIvar(self, iv) : nil;   // ARC __strong id; never deref with ->
+        if (item && [item respondsToSelector:@selector(HDPlaybackURL)]) {
+            id hdURL = ((id (*)(id, SEL))objc_msgSend)(item, @selector(HDPlaybackURL));
+            if (hdURL != nil) {                           // HD tier exists → force it
+                g_storyHDForced.fetch_add(1);
+                return YES;
+            }
+        }
+    }
+    return orig__isProgressiveHD ? orig__isProgressiveHD(self, _cmd) : NO;
+}
+
+// ============================================================================
 // Swizzle Registration & Initialization
 // ============================================================================
 
@@ -1511,6 +1602,20 @@ static void SwizzleDashClasses(void) {
                           (IMP *)&orig_FNFVideoPlayer_playWithReason);
     }
 
+    // 7. Stories progressive HD force: -[FNFPlayerAssetLoader _isProgressiveHD] (B16@0:8, register-only).
+    // Guard on the exact type encoding so a renamed/changed private method degrades to "no effect", not a crash.
+    Class loaderCls = objc_getClass("FNFPlayerAssetLoader");
+    if (loaderCls) {
+        Method m = class_getInstanceMethod(loaderCls, sel_registerName("_isProgressiveHD"));
+        const char *enc = m ? method_getTypeEncoding(m) : NULL;
+        if (m && enc && strcmp(enc, "B16@0:8") == 0) {
+            SafeSwizzleMethod(loaderCls, sel_registerName("_isProgressiveHD"),
+                              (IMP)Hook__isProgressiveHD, (IMP *)&orig__isProgressiveHD);
+        } else {
+            DashLog(@"[STORY] _isProgressiveHD missing or unexpected encoding (%s); skipping stories HD force", enc ? enc : "nil");
+        }
+    }
+
     DashLog(@"1440p VP9 DASH hook registration pass finished");
 }
 
@@ -1596,13 +1701,15 @@ void InstagramDash1440p_Init(void) {
         DashLog(@"Apple VideoToolbox VP9 Hardware/Hybrid Decoder Enabled");
         DashLog(@"==================================================================");
 
-        if ([[NSUserDefaults standardUserDefaults] objectForKey:@"InstagramDash1440p_mode"] != nil) {
-            NSInteger savedMode = [[NSUserDefaults standardUserDefaults] integerForKey:@"InstagramDash1440p_mode"];
-            if (savedMode >= 0 && savedMode <= 2) {
+        // Key bumped to _v2 (the mode value 2 changed meaning: old Disabled → new CellularLowStart),
+        // so a pre-update saved mode is ignored and we start at the default (Max).
+        if ([[NSUserDefaults standardUserDefaults] objectForKey:@"InstagramDash1440p_mode_v2"] != nil) {
+            NSInteger savedMode = [[NSUserDefaults standardUserDefaults] integerForKey:@"InstagramDash1440p_mode_v2"];
+            if (savedMode >= 0 && savedMode <= InstagramDash1440pMode_Disabled) {
                 g_dashMode = (InstagramDash1440pMode)savedMode;
             }
         }
-        InstagramWifiSpoofer_SetEnabled(g_dashMode != InstagramDash1440pMode_Disabled);
+        InstagramDash1440p_RefreshNetwork();   // sets cellular cache + syncs spoofer per mode
 
         HookVTDecompressionSessionCreateOnce();
         ApplyAllDash1440pSwizzles();
@@ -1614,6 +1721,14 @@ void InstagramDash1440p_Init(void) {
                                                        usingBlock:^(NSNotification * _Nonnull note) {
             DashLog(@"UIApplicationDidFinishLaunchingNotification received, refreshing swizzles");
             ApplyAllDash1440pSwizzles();
+        }];
+
+        // Re-check real network on every foreground so Wi-Fi↔cellular switches take effect.
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                           object:nil
+                                                            queue:[NSOperationQueue mainQueue]
+                                                       usingBlock:^(NSNotification * _Nonnull note) {
+            InstagramDash1440p_RefreshNetwork();
         }];
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

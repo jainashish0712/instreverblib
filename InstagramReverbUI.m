@@ -19,8 +19,12 @@
 #import "InstagramReverb.h"
 #import "InstagramDash1440p.h"
 #import "InstagramWifiSpoofer.h"
-// [PARKED: high-res image "Img Max" mode — held for future, do not compile into main dylib]
-// #import "InstagramHighResImages.h"
+// High-res images live in the SEPARATE InstagramHighResImages.dylib. This HUD controls it only through the
+// shared NSUserDefaults key below (no linked symbols), so the main tweak builds/loads without that dylib.
+static NSString * const kHiResModeKey = @"InstagramHighResImages_mode";  // 0=Off,1=Max,2=Orig,3=Proc
+static NSString *HiResModeName(NSInteger m) {
+    switch (m) { case 1: return @"Img Max"; case 2: return @"Img Orig"; case 3: return @"Img Proc"; default: return @"Img Off"; }
+}
 
 // Accent Color: Vibrant Neon Green #1DB954 for maximum visibility and contrast
 #define ACCENT_COLOR [UIColor colorWithRed:(29.0f/255.0f) green:(185.0f/255.0f) blue:(84.0f/255.0f) alpha:1.0f]
@@ -174,7 +178,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
 @property (nonatomic, strong) MPVolumeView *internalVolumeView;
 @property (nonatomic, strong) NSTimer *inactivityTimer;
 
-// Touch, Swipe & 4-Second Hold Drag State
+// Touch, Swipe & 1.5s (1500ms) Hold-to-Drag State
 @property (nonatomic, strong) NSTimer *holdTimer;
 @property (nonatomic, assign) CGPoint touchDownPoint;
 @property (nonatomic, assign) float touchDownVolume;
@@ -183,6 +187,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
 
 - (float)currentSystemVolume;
 - (void)updateFillForVolume:(float)volume;
+- (void)updateFillForVolume:(float)volume animated:(BOOL)animated;
 - (void)setSystemVolume:(float)volume;
 - (void)revealAndResetTimer;
 
@@ -213,7 +218,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
         [self addSubview:_trackView];
 
         _fillView = [[UIView alloc] initWithFrame:CGRectMake(0, self.bounds.size.height, self.bounds.size.width, 0)];
-        _fillView.backgroundColor = ACCENT_COLOR;
+        _fillView.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.95f];  // native HUD fill is white
         _fillView.userInteractionEnabled = NO;
         [self addSubview:_fillView];
 
@@ -255,12 +260,26 @@ static UIButton *CreateTinyStepButton(NSString *title) {
 }
 
 - (void)updateFillForVolume:(float)volume {
+    [self updateFillForVolume:volume animated:NO];
+}
+
+- (void)updateFillForVolume:(float)volume animated:(BOOL)animated {
     volume = fmaxf(0.0f, fminf(1.0f, volume));
     CGFloat h = self.bounds.size.height;
     CGFloat w = self.bounds.size.width;
     CGFloat fillH = roundf(h * volume);
     CGFloat fillY = h - fillH;
-    self.fillView.frame = CGRectMake(0, fillY, w, fillH);
+    CGRect target = CGRectMake(0, fillY, w, fillH);
+    if (animated) {
+        // Gentle spring so hardware-button / headphone changes settle like the native HUD fill.
+        // Finger-dragging stays unanimated (tracks the touch 1:1) — see setSystemVolume.
+        [UIView animateWithDuration:0.42 delay:0.0
+             usingSpringWithDamping:0.72 initialSpringVelocity:0.0
+                            options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                         animations:^{ self.fillView.frame = target; } completion:nil];
+    } else {
+        self.fillView.frame = target;
+    }
 }
 
 - (void)setSystemVolume:(float)volume {
@@ -317,13 +336,19 @@ static UIButton *CreateTinyStepButton(NSString *title) {
         }];
     }
 
+    // Native-style grab: the capsule inflates (mostly wider) under the finger, springs back on release.
+    [UIView animateWithDuration:0.28 delay:0.0
+         usingSpringWithDamping:0.6 initialSpringVelocity:0.0
+                        options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                     animations:^{ self.transform = CGAffineTransformMakeScale(1.14f, 1.05f); } completion:nil];
+
     // Record initial touch state (NO volume change on touch!)
     self.touchDownPoint = [touch locationInView:self];
     self.touchDownVolume = [self currentSystemVolume];
     self.isSwipingVolume = NO;
     self.isDraggingBar = NO;
 
-    // Start strict 4.0-second hold timer to unlock dragging anywhere
+    // Start 1.5s (1500ms) hold timer to unlock dragging the bar anywhere
     [self.holdTimer invalidate];
     __weak typeof(self) weakSelf = self;
     self.holdTimer = [NSTimer timerWithTimeInterval:1.5
@@ -358,7 +383,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
     UIView *superview = self.superview;
     if (!superview) return;
 
-    // 1. If 4-second hold unlocked, drag the bar anywhere across the screen
+    // 1. If the 1.5s hold unlocked, drag the bar anywhere across the screen
     if (self.isDraggingBar) {
         CGPoint pt = [touch locationInView:superview];
         CGRect bounds = superview.bounds;
@@ -396,19 +421,26 @@ static UIButton *CreateTinyStepButton(NSString *title) {
     }
 }
 
+- (void)resetToRestingStateWasDragging:(BOOL)wasDragging {
+    // Spring the capsule back to resting size (undoes both grab-inflate and drag-scale).
+    [UIView animateWithDuration:0.3 delay:0.0
+         usingSpringWithDamping:0.7 initialSpringVelocity:0.0
+                        options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                     animations:^{
+        self.transform = CGAffineTransformIdentity;
+        if (wasDragging) self.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.25f].CGColor;
+    } completion:nil];
+}
+
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesEnded:touches withEvent:event];
 
     [self.holdTimer invalidate];
     self.holdTimer = nil;
 
-    if (self.isDraggingBar) {
-        self.isDraggingBar = NO;
-        [UIView animateWithDuration:0.2 animations:^{
-            self.transform = CGAffineTransformIdentity;
-            self.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.25f].CGColor;
-        }];
-    }
+    BOOL wasDragging = self.isDraggingBar;
+    self.isDraggingBar = NO;
+    [self resetToRestingStateWasDragging:wasDragging];
 
     self.isSwipingVolume = NO;
     [self revealAndResetTimer];
@@ -420,13 +452,9 @@ static UIButton *CreateTinyStepButton(NSString *title) {
     [self.holdTimer invalidate];
     self.holdTimer = nil;
 
-    if (self.isDraggingBar) {
-        self.isDraggingBar = NO;
-        [UIView animateWithDuration:0.2 animations:^{
-            self.transform = CGAffineTransformIdentity;
-            self.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.25f].CGColor;
-        }];
-    }
+    BOOL wasDragging = self.isDraggingBar;
+    self.isDraggingBar = NO;
+    [self resetToRestingStateWasDragging:wasDragging];
 
     self.isSwipingVolume = NO;
     [self revealAndResetTimer];
@@ -436,7 +464,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
     if ([keyPath isEqualToString:@"outputVolume"]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             float vol = [[AVAudioSession sharedInstance] outputVolume];
-            [self updateFillForVolume:vol];
+            [self updateFillForVolume:vol animated:YES];
             [self revealAndResetTimer];
         });
     } else {
@@ -451,7 +479,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
         if (userInfo && userInfo[@"AVSystemController_AudioVolumeNotificationParameter"]) {
             vol = [userInfo[@"AVSystemController_AudioVolumeNotificationParameter"] floatValue];
         }
-        [self updateFillForVolume:vol];
+        [self updateFillForVolume:vol animated:YES];
         [self revealAndResetTimer];
     });
 }
@@ -658,7 +686,8 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 @property (nonatomic, strong) UIButton *resetBtn;
 @property (nonatomic, strong) UIButton *cleanCacheBtn;
 @property (nonatomic, strong) UIButton *badgesBtn;
-// [PARKED: high-res image mode] @property (nonatomic, strong) UIButton *imagesBtn;
+@property (nonatomic, strong) UIButton *storiesBtn;
+@property (nonatomic, strong) UIButton *imagesBtn;
 @property (nonatomic, copy) void (^closeHandler)(void);
 
 - (void)refreshValues;
@@ -847,18 +876,27 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
         [_badgesBtn addTarget:self action:@selector(badgesTapped) forControlEvents:UIControlEventTouchUpInside];
         [_contentContainer addSubview:_badgesBtn];
 
-        // [PARKED: high-res image "Img Max" mode — held for future]
-        /*
+        _storiesBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        BOOL storiesOn0 = [[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_storiesMax"];
+        [_storiesBtn setTitle:(storiesOn0 ? @"Stories HD" : @"Stories Std") forState:UIControlStateNormal];
+        [_storiesBtn setTitleColor:(storiesOn0 ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
+        _storiesBtn.titleLabel.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightMedium];
+        _storiesBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+        _storiesBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.07f];
+        _storiesBtn.layer.cornerRadius = 4.5f;
+        [_storiesBtn addTarget:self action:@selector(storiesTapped) forControlEvents:UIControlEventTouchUpInside];
+        [_contentContainer addSubview:_storiesBtn];
+
         _imagesBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        [_imagesBtn setTitle:(InstagramHighResImages_IsEnabled() ? @"Img Max" : @"Img Std") forState:UIControlStateNormal];
-        [_imagesBtn setTitleColor:(InstagramHighResImages_IsEnabled() ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
+        NSInteger im0 = [[NSUserDefaults standardUserDefaults] integerForKey:kHiResModeKey];
+        [_imagesBtn setTitle:HiResModeName(im0) forState:UIControlStateNormal];
+        [_imagesBtn setTitleColor:(im0 ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
         _imagesBtn.titleLabel.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightMedium];
         _imagesBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
         _imagesBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.07f];
         _imagesBtn.layer.cornerRadius = 4.5f;
         [_imagesBtn addTarget:self action:@selector(imagesTapped) forControlEvents:UIControlEventTouchUpInside];
         [_contentContainer addSubview:_imagesBtn];
-        */
 
         // Draggable Pan Gesture for HUD (without interfering with sliders or buttons)
         UIPanGestureRecognizer *hudPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
@@ -973,13 +1011,14 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
     _roomSlider.frame = CGRectMake(pad, y, w, sliderH);
     y += sliderH + 5.0f;
 
-    // 4. Action Buttons: Reset / Clean / Badges (3-up, single line; titles autoshrink)
+    // 4. Action Buttons: Reset / Clean / Badges / Stories / Img (5-up, single line; titles autoshrink)
     CGFloat actionBtnGap = 3.0f;
-    CGFloat qBtnW = (w - actionBtnGap * 2.0f) / 3.0f;
+    CGFloat qBtnW = (w - actionBtnGap * 4.0f) / 5.0f;
     _resetBtn.frame = CGRectMake(pad, y, qBtnW, 20.0f);
     _cleanCacheBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap), y, qBtnW, 20.0f);
     _badgesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 2.0f, y, qBtnW, 20.0f);
-    // [PARKED: high-res image mode] _imagesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 3.0f, y, qBtnW, 20.0f);
+    _storiesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 3.0f, y, qBtnW, 20.0f);
+    _imagesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 4.0f, y, qBtnW, 20.0f);
 }
 
 - (void)refreshValues {
@@ -1140,17 +1179,25 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
     [self.badgesBtn setTitle:(hidden ? @"Badges Off" : @"Badges On") forState:UIControlStateNormal];
 }
 
-// [PARKED: high-res image "Img Max" mode — held for future]
-/*
+- (void)storiesTapped {
+    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback impactOccurred];
+    BOOL on = ![[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_storiesMax"];
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"InstagramReverb_storiesMax"];
+    [self.storiesBtn setTitle:(on ? @"Stories HD" : @"Stories Std") forState:UIControlStateNormal];
+    [self.storiesBtn setTitleColor:(on ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
+}
+
 - (void)imagesTapped {
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [feedback impactOccurred];
-    BOOL on = !InstagramHighResImages_IsEnabled();
-    InstagramHighResImages_SetEnabled(on);
-    [self.imagesBtn setTitle:(on ? @"Img Max" : @"Img Std") forState:UIControlStateNormal];
-    [self.imagesBtn setTitleColor:(on ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
+    // Cycle the shared key the SEPARATE InstagramHighResImages.dylib reads: Off → Max → Orig → Proc → Off.
+    NSInteger m = ([[NSUserDefaults standardUserDefaults] integerForKey:kHiResModeKey] + 1) % 4;
+    [[NSUserDefaults standardUserDefaults] setInteger:m forKey:kHiResModeKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self.imagesBtn setTitle:HiResModeName(m) forState:UIControlStateNormal];
+    [self.imagesBtn setTitleColor:(m ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
 }
-*/
 
 - (void)closeTapped {
     if (self.closeHandler) {
@@ -1266,6 +1313,12 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
         // Amber / Orange for Cellular Spoof 1080p mode
         self.layer.borderColor = [UIColor colorWithRed:(255.0f/255.0f) green:(170.0f/255.0f) blue:(0.0f/255.0f) alpha:0.90f].CGColor;
         self.statusDot.backgroundColor = [UIColor colorWithRed:(255.0f/255.0f) green:(170.0f/255.0f) blue:(0.0f/255.0f) alpha:1.0f];
+        self.titleLabel.textColor = [UIColor whiteColor];
+    } else if (mode == InstagramDash1440pMode_CellularLowStart) {
+        text = [NSString stringWithFormat:@"[CELL LOW] %@: %@", quality, repId];
+        // Violet for Cellular Low-Start (lowest first segment, then free ABR)
+        self.layer.borderColor = [UIColor colorWithRed:(167.0f/255.0f) green:(139.0f/255.0f) blue:(250.0f/255.0f) alpha:0.90f].CGColor;
+        self.statusDot.backgroundColor = [UIColor colorWithRed:(167.0f/255.0f) green:(139.0f/255.0f) blue:(250.0f/255.0f) alpha:1.0f];
         self.titleLabel.textColor = [UIColor whiteColor];
     } else {
         // Mode 1: Max Resolution (1440p / 1080p, No 720p)
@@ -1519,7 +1572,7 @@ static NSString *FormatDataRate(double bytesPerSec) {
         _titleLabel.textColor = [UIColor whiteColor];
         _titleLabel.textAlignment = NSTextAlignmentLeft;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        _titleLabel.text = @"CPU: -- | GPU: -- | Net: --";
+        _titleLabel.text = @"CPU: -- | GPU: -- | Net: --/s";
         _titleLabel.userInteractionEnabled = NO;
         [self addSubview:_titleLabel];
 
@@ -1565,7 +1618,6 @@ static NSString *FormatDataRate(double bytesPerSec) {
     if (elapsed <= 0.0) elapsed = 2.0;
 
     PerfNetStats prevStats = self.lastNetStats;
-    NSInteger mode = self.displayMode;
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         float cpu = QueryCurrentProcessCPU();
@@ -1578,37 +1630,21 @@ static NSString *FormatDataRate(double bytesPerSec) {
         double wifiRate = (double)deltaWifi / elapsed;
         double cellRate = (double)deltaCell / elapsed;
 
-        NSString *netText = nil;
-        if (InstagramWifiSpoofer_IsCellularData()) {
-            netText = [NSString stringWithFormat:@"Cell: %@", FormatDataRate(cellRate > 0.0 ? cellRate : (wifiRate > 0.0 ? wifiRate : 0.0))];
-        } else if (cellRate > wifiRate && cellRate > 1024.0) {
-            netText = [NSString stringWithFormat:@"Cell: %@", FormatDataRate(cellRate)];
-        } else {
-            netText = [NSString stringWithFormat:@"WiFi: %@", FormatDataRate(wifiRate)];
-        }
+        // Single fixed format: CPU: % | GPU: % | Net: KB/s or MB/s (whichever interface is moving data).
+        NSString *netText = [NSString stringWithFormat:@"Net: %@", FormatDataRate(MAX(wifiRate, cellRate))];
 
         NSString *displayText = nil;
-        if (mode == 2) {
-            displayText = InstagramDash1440p_GetProfSummary();   // [PROF] temporary readout
-        } else if (mode == 1) {
-            if (gpu >= 0.0f) {
-                displayText = [NSString stringWithFormat:@"C:%.0f%% G:%.0f%% %@", cpu, gpu, FormatDataRate(MAX(wifiRate, cellRate))];
-            } else {
-                displayText = [NSString stringWithFormat:@"C:%.0f%% G:-- %@", cpu, FormatDataRate(MAX(wifiRate, cellRate))];
-            }
+        if (gpu >= 0.0f) {
+            displayText = [NSString stringWithFormat:@"CPU: %.0f%% | GPU: %.0f%% | %@", cpu, gpu, netText];
         } else {
-            if (gpu >= 0.0f) {
-                displayText = [NSString stringWithFormat:@"CPU: %.0f%% | GPU: %.0f%% | %@", cpu, gpu, netText];
-            } else {
-                displayText = [NSString stringWithFormat:@"CPU: %.0f%% | GPU: -- | %@", cpu, netText];
-            }
+            displayText = [NSString stringWithFormat:@"CPU: %.0f%% | GPU: -- | %@", cpu, netText];
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
             self.lastNetStats = currentNet;
             self.lastPollTimestamp = now;
             self.titleLabel.text = displayText;
-            self.titleLabel.lineBreakMode = (mode == 2) ? NSLineBreakByTruncatingTail : NSLineBreakByTruncatingMiddle;   // [PROF] keep the head (select+swDec) visible
+            self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
 
             CGSize fit = [self.titleLabel sizeThatFits:CGSizeMake(360.0f, 20.0f)];
             CGFloat targetWidth = MAX(110.0f, MIN(360.0f, fit.width + 26.0f));
@@ -1630,7 +1666,7 @@ static NSString *FormatDataRate(double bytesPerSec) {
         self.isDimmed = NO;
         return;
     }
-    self.displayMode = (self.displayMode + 1) % 3;   // 0=full, 1=compact, 2=[PROF] (temporary)
+    // Badge format is fixed (CPU% | GPU% | Net); tap just gives a light confirmation + refresh.
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [feedback impactOccurred];
     [self refreshMetrics];
@@ -1802,9 +1838,28 @@ static NSString *FormatDataRate(double bytesPerSec) {
 
         // Apply the saved "badges hidden" preference (and stop perf polling when hidden → battery).
         BOOL badgesHidden = [[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_badgesHidden"];
-        self.dashPill.hidden = badgesHidden;
-        self.perfPill.hidden = badgesHidden;
-        if (badgesHidden) [self.perfPill stopPolling];
+        static BOOL sColdStart = YES;
+        if (sColdStart && badgesHidden) {
+            // Cold start with badges off: flash them for 10s so the user can confirm the tweak is live,
+            // then hide. Only on cold start — warm foregrounds keep them hidden. Doesn't change the pref.
+            self.dashPill.hidden = NO;
+            self.perfPill.hidden = NO;
+            [self.perfPill startPolling];
+            [self.perfPill refreshMetrics];
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if ([[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_badgesHidden"]) {
+                    weakSelf.dashPill.hidden = YES;
+                    weakSelf.perfPill.hidden = YES;
+                    [weakSelf.perfPill stopPolling];
+                }
+            });
+        } else {
+            self.dashPill.hidden = badgesHidden;
+            self.perfPill.hidden = badgesHidden;
+            if (badgesHidden) [self.perfPill stopPolling];
+        }
+        sColdStart = NO;
 
         static BOOL sGestureAdded = NO;
         if (!sGestureAdded) {
@@ -1912,6 +1967,9 @@ static NSString *FormatDataRate(double bytesPerSec) {
 // ============================================================================
 __attribute__((constructor))
 static void InstagramReverbUIInit(void) {
+    // Badges hidden by default (clean UI); Stories-Max on by default. Explicit toggles persist and override.
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"InstagramReverb_badgesHidden": @YES,
+                                                              @"InstagramReverb_storiesMax": @YES}];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]

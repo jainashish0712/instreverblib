@@ -20,8 +20,10 @@
 #import <stdatomic.h>
 #import "InstagramHighResImages.h"
 
-static NSString * const kHighResDefaultsKey = @"InstagramHighResImages_enabled";
-static volatile BOOL g_hiResEnabled = NO;
+// Runtime source-strategy knob so we can A/B on-device without a rebuild:
+//   0 = Off, 1 = Max (largest of both arrays), 2 = Orig (originalImageVersions only), 3 = Proc (processedImageVersions only)
+static NSString * const kHighResDefaultsKey = @"InstagramHighResImages_mode";
+static volatile int g_hiResMode = 0;
 
 // Upper bound we ask Instagram's own pickers for. Larger than any candidate IG serves today
 // (1080 / 1440 wide), so the picker returns its largest variant; bounded so we never send
@@ -49,16 +51,121 @@ static id RecordResult(id url) {
     return url;
 }
 
-BOOL InstagramHighResImages_IsEnabled(void) { return g_hiResEnabled; }
+// ---------------------------------------------------------------------------
+// Auto-upgrade + self-check: return the LARGEST image URL the app ALREADY holds for this photo
+// (IGPhoto._originalImageVersions / _processedImageVersions, NSArrays of IGImageURL). If the app
+// received the source-res (e.g. 3072-wide) URL but was merely *selecting* a smaller one, this
+// surfaces it with NO network call. The log tells us whether source-res is actually present.
+// ---------------------------------------------------------------------------
+static double IGImageURLDim(id url, SEL sel) {
+    if (!url || ![url respondsToSelector:sel]) return 0.0;
+    Method m = class_getInstanceMethod(object_getClass(url), sel);
+    const char *t = m ? method_getTypeEncoding(m) : NULL;
+    return (t && t[0] == 'd') ? ((double (*)(id, SEL))objc_msgSend)(url, sel) : 0.0;  // trust only double getters
+}
+static double IGImageURLWidth(id url)  { static SEL s; if (!s) s = sel_registerName("width");  return IGImageURLDim(url, s); }
+static double IGImageURLHeight(id url) { static SEL s; if (!s) s = sel_registerName("height"); return IGImageURLDim(url, s); }
 
-void InstagramHighResImages_SetEnabled(BOOL enabled) {
-    g_hiResEnabled = enabled;
-    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kHighResDefaultsKey];
+static NSArray *PhotoVersionsIvar(id photo, const char *name) {
+    Ivar iv = class_getInstanceVariable(object_getClass(photo), name);
+    id arr = iv ? object_getIvar(photo, iv) : nil;
+    return [arr isKindOfClass:[NSArray class]] ? (NSArray *)arr : nil;
+}
+
+// mode 1 = largest of both arrays, 2 = originalImageVersions only, 3 = processedImageVersions only.
+static id LargestExistingImageURL(id photo) {
+    int mode = g_hiResMode;
+    const char *lists[2]; int n = 0;
+    if (mode == 2)      { lists[0] = "_originalImageVersions";  n = 1; }
+    else if (mode == 3) { lists[0] = "_processedImageVersions"; n = 1; }
+    else                { lists[0] = "_originalImageVersions"; lists[1] = "_processedImageVersions"; n = 2; }
+    id best = nil; double bestW = 0.0;
+    for (int i = 0; i < n; i++) {
+        for (id u in PhotoVersionsIvar(photo, lists[i])) {
+            double w = IGImageURLWidth(u);
+            if (w > bestW) { bestW = w; best = u; }
+        }
+    }
+    return best;
+}
+
+static NSString *PhotoMediaID(id photo) {
+    static SEL s; if (!s) s = sel_registerName("mediaID");
+    if (![photo respondsToSelector:s]) return nil;
+    id v = ((id (*)(id, SEL))objc_msgSend)(photo, s);
+    return [v isKindOfClass:[NSString class]] ? v : nil;
+}
+
+// Log file: Documents/imglog/hires.log
+static NSString *HiResLogPath(void) {
+    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+    NSString *dir = [doc stringByAppendingPathComponent:@"imglog"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    return [dir stringByAppendingPathComponent:@"hires.log"];
+}
+static NSString *VersionsDims(NSArray *arr) {
+    NSMutableArray *d = [NSMutableArray array];
+    for (id u in arr) { double w = IGImageURLWidth(u), h = IGImageURLHeight(u); if (w > 0) [d addObject:[NSString stringWithFormat:@"%.0fx%.0f", w, h]]; }
+    return [d componentsJoinedByString:@","];
+}
+// Log the available versions once per mediaID (capped) so we can see if source-res is present.
+static void LogPhotoVersionsOnce(id photo) {
+    static NSMutableSet *seen; static NSUInteger count; static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    NSString *mid = PhotoMediaID(photo); if (!mid.length) return;
+    BOOL go = NO;
+    pthread_mutex_lock(&mtx);
+    if (!seen) seen = [NSMutableSet set];
+    if (![seen containsObject:mid] && count < 80) { [seen addObject:mid]; count++; go = YES; }
+    pthread_mutex_unlock(&mtx);
+    if (!go) return;
+    id best = LargestExistingImageURL(photo);
+    NSString *line = [NSString stringWithFormat:@"%@  mediaID=%@  orig=[%@]  proc=[%@]  largest=%.0fx%.0f\n",
+                      [NSDate date], mid, VersionsDims(PhotoVersionsIvar(photo, "_originalImageVersions")),
+                      VersionsDims(PhotoVersionsIvar(photo, "_processedImageVersions")),
+                      IGImageURLWidth(best), IGImageURLHeight(best)];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        FILE *f = fopen(HiResLogPath().UTF8String, "a");
+        if (f) { fputs(line.UTF8String, f); fclose(f); }
+    });
+}
+
+// What the hooks return when enabled: the largest existing version (+ logs once, + records stats).
+static id HiResOverride(id photo) {
+    LogPhotoVersionsOnce(photo);
+    id best = LargestExistingImageURL(photo);
+    if (best) {
+        long long w = (long long)IGImageURLWidth(best), h = (long long)IGImageURLHeight(best);
+        if (w > atomic_load(&g_maxW)) { atomic_store(&g_maxW, w); atomic_store(&g_maxH, h); }
+    }
+    return best;
+}
+
+BOOL InstagramHighResImages_IsEnabled(void) { return g_hiResMode != 0; }
+
+int InstagramHighResImages_GetMode(void) { return g_hiResMode; }
+
+void InstagramHighResImages_SetMode(int mode) {
+    if (mode < 0 || mode > 3) mode = 0;
+    g_hiResMode = mode;
+    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:kHighResDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+int InstagramHighResImages_CycleMode(void) {
+    int next = (g_hiResMode + 1) % 4;   // Off → Max → Orig → Proc → Off
+    InstagramHighResImages_SetMode(next);
+    return next;
+}
+
+void InstagramHighResImages_SetEnabled(BOOL enabled) { InstagramHighResImages_SetMode(enabled ? 1 : 0); }
+
+NSString *InstagramHighResImages_GetModeName(int mode) {
+    switch (mode) { case 1: return @"Img Max"; case 2: return @"Img Orig"; case 3: return @"Img Proc"; default: return @"Img Off"; }
 }
 
 NSString *InstagramHighResImages_GetStatsString(void) {
     return [NSString stringWithFormat:@"img %@ got=%lldx%lld orig=%lld sf=%lld w=%lld sz=%lld scan=%lld",
-            g_hiResEnabled ? @"MAX" : @"std",
+            InstagramHighResImages_GetModeName(g_hiResMode),
             atomic_load(&g_maxW), atomic_load(&g_maxH), atomic_load(&g_maxOrigW),
             atomic_load(&g_cntSmartFetch), atomic_load(&g_cntWidth),
             atomic_load(&g_cntSize), atomic_load(&g_cntScans)];
@@ -86,13 +193,7 @@ typedef id (*SmartFetchIMP)(id, SEL, double, double, id, id, NSInteger, double);
 static SmartFetchIMP orig_smartfetch = NULL;
 static id Hook_SmartFetch(id self, SEL _cmd, double containerWidth, double scaleFactor,
                           id cdnAllowList, id qplLogger, NSInteger loggingRequestId, double underfetch) {
-    if (g_hiResEnabled && containerWidth > 0.0) {
-        double scale = scaleFactor > 0.0 ? scaleFactor : 3.0;
-        double targetPx = MAX(containerWidth * scale, OriginalWidthPx(self));
-        containerWidth = targetPx / scale;
-        underfetch = 0.0;
-        atomic_fetch_add(&g_cntSmartFetch, 1);
-    }
+    if (g_hiResMode) { id b = HiResOverride(self); if (b) { atomic_fetch_add(&g_cntSmartFetch, 1); return b; } }
     return RecordResult(orig_smartfetch(self, _cmd, containerWidth, scaleFactor, cdnAllowList, qplLogger, loggingRequestId, underfetch));
 }
 
@@ -106,18 +207,21 @@ static WidthIMP orig_imageTypedURLForWidth = NULL;
 static WidthIMP orig_coverImageTypedURLForWidth = NULL;
 
 static inline double HiResWidth(id self, double width) {
-    if (!g_hiResEnabled) return width;
+    if (!g_hiResMode) return width;
     atomic_fetch_add(&g_cntWidth, 1);
     return MaxTargetWidth(self, width);
 }
 static id Hook_ImageURLForWidth(id self, SEL _cmd, double w) {
-    return RecordResult(orig_imageURLForWidth(self, _cmd, HiResWidth(self, w)));
+    if (g_hiResMode) { id b = HiResOverride(self); if (b) { atomic_fetch_add(&g_cntWidth, 1); return b; } }
+    return RecordResult(orig_imageURLForWidth(self, _cmd, w));
 }
 static id Hook_ImageTypedURLForWidth(id self, SEL _cmd, double w) {
-    return RecordResult(orig_imageTypedURLForWidth(self, _cmd, HiResWidth(self, w)));
+    if (g_hiResMode) { id b = HiResOverride(self); if (b) { atomic_fetch_add(&g_cntWidth, 1); return b; } }
+    return RecordResult(orig_imageTypedURLForWidth(self, _cmd, w));
 }
 static id Hook_CoverImageTypedURLForWidth(id self, SEL _cmd, double w) {
-    return RecordResult(orig_coverImageTypedURLForWidth(self, _cmd, HiResWidth(self, w)));
+    if (g_hiResMode) { id b = HiResOverride(self); if (b) { atomic_fetch_add(&g_cntWidth, 1); return b; } }
+    return RecordResult(orig_coverImageTypedURLForWidth(self, _cmd, w));
 }
 
 typedef id (*SizeIMP)(id, SEL, CGSize);
@@ -125,16 +229,18 @@ static SizeIMP orig_imageURLForSize = NULL;
 static SizeIMP orig_imageTypedURLForSize = NULL;
 
 static inline CGSize HiResSize(id self, CGSize s) {
-    if (!g_hiResEnabled || s.width <= 0.0 || s.height <= 0.0) return s;
+    if (!g_hiResMode || s.width <= 0.0 || s.height <= 0.0) return s;
     atomic_fetch_add(&g_cntSize, 1);
     double k = MaxTargetWidth(self, s.width) / s.width;   // keep aspect ratio
     return CGSizeMake(s.width * k, s.height * k);
 }
 static id Hook_ImageURLForSize(id self, SEL _cmd, CGSize s) {
-    return RecordResult(orig_imageURLForSize(self, _cmd, HiResSize(self, s)));
+    if (g_hiResMode) { id b = HiResOverride(self); if (b) { atomic_fetch_add(&g_cntSize, 1); return b; } }
+    return RecordResult(orig_imageURLForSize(self, _cmd, s));
 }
 static id Hook_ImageTypedURLForSize(id self, SEL _cmd, CGSize s) {
-    return RecordResult(orig_imageTypedURLForSize(self, _cmd, HiResSize(self, s)));
+    if (g_hiResMode) { id b = HiResOverride(self); if (b) { atomic_fetch_add(&g_cntSize, 1); return b; } }
+    return RecordResult(orig_imageTypedURLForSize(self, _cmd, s));
 }
 
 // ---------------------------------------------------------------------------
@@ -146,11 +252,11 @@ static GetterIMP orig_imageURL_scansProfile = NULL;
 static GetterIMP orig_imageBaseURL_scansProfile = NULL;
 
 static id Hook_ImageURL_ScansProfile(id self, SEL _cmd) {
-    if (g_hiResEnabled) { atomic_fetch_add(&g_cntScans, 1); return nil; }
+    if (g_hiResMode) { atomic_fetch_add(&g_cntScans, 1); return nil; }
     return orig_imageURL_scansProfile(self, _cmd);
 }
 static id Hook_ImageBaseURL_ScansProfile(id self, SEL _cmd) {
-    if (g_hiResEnabled) { atomic_fetch_add(&g_cntScans, 1); return nil; }
+    if (g_hiResMode) { atomic_fetch_add(&g_cntScans, 1); return nil; }
     return orig_imageBaseURL_scansProfile(self, _cmd);
 }
 
@@ -191,7 +297,15 @@ static void ApplyHighResImageSwizzles(void) {
 
 __attribute__((constructor))
 static void InstagramHighResImagesInit(void) {
-    g_hiResEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:kHighResDefaultsKey];
+    int m = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
+    g_hiResMode = (m >= 0 && m <= 3) ? m : 0;
+    // Keep the mode live when the main tweak's HUD button writes the shared key (same process).
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
+                                                      object:nil queue:nil
+                                                  usingBlock:^(__unused NSNotification *n) {
+        int mm = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
+        g_hiResMode = (mm >= 0 && mm <= 3) ? mm : 0;
+    }];
     ApplyHighResImageSwizzles();
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                       object:nil

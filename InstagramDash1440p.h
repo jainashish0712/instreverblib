@@ -12,9 +12,10 @@ extern "C" {
 #endif
 
 typedef NS_ENUM(NSInteger, InstagramDash1440pMode) {
-    InstagramDash1440pMode_MaxResolution = 0,      // Mode 1: 1440p / 1080p Max (Never 720p, 1440p forced on all 1440p reels)
-    InstagramDash1440pMode_CellularSpoof1080p = 1, // Mode 2: Cellular spoofed to Wi-Fi for 1080p reels for all (Capped at 1080p, No 720p)
-    InstagramDash1440pMode_Disabled = 2            // Mode 3: Disabled (Strictly native Instagram default behaviour)
+    InstagramDash1440pMode_MaxResolution = 0,      // Mode 1: Wi-Fi → 1440p/1080p (no 720p); cellular untouched
+    InstagramDash1440pMode_CellularSpoof1080p = 1, // Mode 2: Cellular spoofed to Wi-Fi for 1080p for all (capped 1080p, no 720p)
+    InstagramDash1440pMode_CellularLowStart = 2,   // Mode 3: Wi-Fi stock; cellular starts at LOWEST quality, then free ABR
+    InstagramDash1440pMode_Disabled = 3            // Mode 4: Disabled (strictly native Instagram default everywhere)
 };
 
 // Master initialization
