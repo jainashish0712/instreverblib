@@ -21,9 +21,9 @@
 #import "InstagramWifiSpoofer.h"
 // High-res images live in the SEPARATE InstagramHighResImages.dylib. This HUD controls it only through the
 // shared NSUserDefaults key below (no linked symbols), so the main tweak builds/loads without that dylib.
-static NSString * const kHiResModeKey = @"InstagramHighResImages_mode";  // 0=Off,1=Max,2=Orig,3=Proc
+static NSString * const kHiResModeKey = @"InstagramHighResImages_mode";  // 0=Off, 1=Auto, 2=Manual (Fetch button)
 static NSString *HiResModeName(NSInteger m) {
-    switch (m) { case 1: return @"Img Max"; case 2: return @"Img Orig"; case 3: return @"Img Proc"; default: return @"Img Off"; }
+    switch (m) { case 1: return @"Img Auto"; case 2: return @"Img Manual"; default: return @"Img Off"; }
 }
 
 // Accent Color: Vibrant Neon Green #1DB954 for maximum visibility and contrast
@@ -1191,8 +1191,8 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 - (void)imagesTapped {
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [feedback impactOccurred];
-    // Cycle the shared key the SEPARATE InstagramHighResImages.dylib reads: Off → Max → Orig → Proc → Off.
-    NSInteger m = ([[NSUserDefaults standardUserDefaults] integerForKey:kHiResModeKey] + 1) % 4;
+    // Auto mode disabled for now — toggle Off(0) ↔ Manual(2) only (on-demand Fetch button).
+    NSInteger m = ([[NSUserDefaults standardUserDefaults] integerForKey:kHiResModeKey] == 2) ? 0 : 2;
     [[NSUserDefaults standardUserDefaults] setInteger:m forKey:kHiResModeKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self.imagesBtn setTitle:HiResModeName(m) forState:UIControlStateNormal];

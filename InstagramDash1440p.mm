@@ -99,7 +99,10 @@ static void ProfFlushIfDue(void) {
 
     NSString *line = [ProfSummaryString() stringByAppendingString:@"\n"];
     NSString *path = InstagramDash1440p_GetLogFilePath();
-    FILE *f = fopen(path.UTF8String, "a");
+    // Cap this temporary [PROF]/[STORY] log at ~1 MB (truncate instead of append) so it can't grow unbounded.
+    NSNumber *sz = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileSize];
+    const char *mode = (sz && sz.unsignedLongLongValue > (1024ULL * 1024ULL)) ? "w" : "a";
+    FILE *f = fopen(path.UTF8String, mode);
     if (f) { fputs(line.UTF8String, f); fclose(f); }
 }
 

@@ -2,8 +2,9 @@
 // Source-resolution images: returns the LARGEST image URL the app already holds per photo
 // (IGPhoto._originalImageVersions / _processedImageVersions). Built as a SEPARATE dylib
 // (InstagramHighResImages.dylib) so it can be injected/removed independently of the main tweak.
-// Runtime strategy knob persisted in NSUserDefaults key "InstagramHighResImages_mode":
-//   0 = Off, 1 = Max (largest of both), 2 = Orig (originalImageVersions), 3 = Proc (processedImageVersions).
+// Runtime mode persisted in NSUserDefaults key "InstagramHighResImages_mode":
+//   0 = Off, 1 = Auto (upgrade every full-screen photo), 2 = Manual (no auto-upgrade; a floating "HD" Fetch
+//   button upgrades the on-screen photo on demand). Thumbnails/avatars are never upgraded (cache safety).
 
 #import <Foundation/Foundation.h>
 
