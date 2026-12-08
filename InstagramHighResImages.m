@@ -481,16 +481,16 @@ static void ApplyHighResImageSwizzles(void) {
 
 __attribute__((constructor))
 static void InstagramHighResImagesInit(void) {
-    // Auto (1) is disabled for now: coerce to Off. Only 0 (Off) and 2 (Manual, on-demand Fetch) are active.
+    // All three modes live & on-demand: 0=Off, 1=Auto (every full-screen photo), 2=Manual (HD button).
     int m = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
-    g_hiResMode = (m == 2) ? 2 : 0;
+    g_hiResMode = (m == 1 || m == 2) ? m : 0;
     // Keep the mode live when the main tweak's HUD button writes the shared key (same process); show/hide the
     // Manual Fetch button to match.
     [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
                                                       object:nil queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *n) {
         int mm = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
-        g_hiResMode = (mm == 2) ? 2 : 0;
+        g_hiResMode = (mm == 1 || mm == 2) ? mm : 0;
         UpdateFetchButton();
     }];
     ApplyHighResImageSwizzles();

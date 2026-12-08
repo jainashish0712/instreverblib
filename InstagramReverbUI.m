@@ -1191,8 +1191,8 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 - (void)imagesTapped {
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [feedback impactOccurred];
-    // Auto mode disabled for now — toggle Off(0) ↔ Manual(2) only (on-demand Fetch button).
-    NSInteger m = ([[NSUserDefaults standardUserDefaults] integerForKey:kHiResModeKey] == 2) ? 0 : 2;
+    // Cycle all three on-demand: Off(0) → Auto(1, every photo) → Manual(2, HD button) → Off.
+    NSInteger m = ([[NSUserDefaults standardUserDefaults] integerForKey:kHiResModeKey] + 1) % 3;
     [[NSUserDefaults standardUserDefaults] setInteger:m forKey:kHiResModeKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self.imagesBtn setTitle:HiResModeName(m) forState:UIControlStateNormal];
@@ -1796,19 +1796,21 @@ static NSString *FormatDataRate(double bytesPerSec) {
         }
 
         // Separate Thin Vertical 70x20px Draggable System Volume Bar (Default Right-Hand Edge Position)
-        if (!self.volumeBar) {
-            CGFloat barW = 20.0f;
-            CGFloat barH = 70.0f;
-            CGFloat initialX = container.bounds.size.width - barW - 14.0f;
-            CGFloat initialY = 280.0f;
-            self.volumeBar = [[InstagramReverbVolumeBar alloc] initWithFrame:CGRectMake(initialX, initialY, barW, barH)];
-            [container addSubview:self.volumeBar];
-            [self.volumeBar updateFillForVolume:[self.volumeBar currentSystemVolume]];
-            [self.volumeBar revealAndResetTimer];
-        } else if (!self.volumeBar.superview) {
-            [container addSubview:self.volumeBar];
-            [self.volumeBar revealAndResetTimer];
-        }
+        // Disabled per request — volume slider commented out so it never appears. self.volumeBar stays nil;
+        // the remaining [self.volumeBar revealAndResetTimer] calls are no-ops on nil (safe).
+        // if (!self.volumeBar) {
+        //     CGFloat barW = 20.0f;
+        //     CGFloat barH = 70.0f;
+        //     CGFloat initialX = container.bounds.size.width - barW - 14.0f;
+        //     CGFloat initialY = 280.0f;
+        //     self.volumeBar = [[InstagramReverbVolumeBar alloc] initWithFrame:CGRectMake(initialX, initialY, barW, barH)];
+        //     [container addSubview:self.volumeBar];
+        //     [self.volumeBar updateFillForVolume:[self.volumeBar currentSystemVolume]];
+        //     [self.volumeBar revealAndResetTimer];
+        // } else if (!self.volumeBar.superview) {
+        //     [container addSubview:self.volumeBar];
+        //     [self.volumeBar revealAndResetTimer];
+        // }
 
         // Floating 1440p DASH Quality Pill in top-right
         if (!self.dashPill) {
