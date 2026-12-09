@@ -25,7 +25,7 @@ userscript mirrors the iOS logic.
 - `InstagramDash1440p.user.js` — web userscript (Tampermonkey), mirrors the selection logic.
 
 ## The 4 DASH modes (`InstagramDash1440pMode`, cycle on the dash pill)
-0 **MaxResolution** (default): Wi-Fi → 1440p/1080p lock; cellular → untouched.
+0 **MaxResolution** (default): 1440p/1080p lock on Wi-Fi and cellular alike (no limits; cellular is spoofed to Wi-Fi).
 1 **CellularSpoof1080p**: spoof cellular→Wi-Fi for 1080p.
 2 **CellularLowStart**: Wi-Fi stock; cellular → forced LOWEST first segment, then free ABR (weak-signal data-saver).
 3 **Disabled**: pure stock.

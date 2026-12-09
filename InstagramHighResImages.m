@@ -1,10 +1,9 @@
 // InstagramHighResImages.m
 // "Images: Max" mode. Hook targets verified in FBSharedFramework (IG V2.6.0) ObjC method tables:
-//   -[IGPhoto imageURLForWidth:]                 @24@0:8d16
 //   -[IGPhoto imageTypedURLForWidth:]            @24@0:8d16
 //   -[IGPhoto coverImageTypedURLForWidth:]       @24@0:8d16
-//   -[IGPhoto imageURLForSize:]                  @32@0:8{CGSize=dd}16
 //   -[IGPhoto imageTypedURLForSize:]             @32@0:8{CGSize=dd}16
+//   (-imageURLForWidth: / -imageURLForSize: return NSURL = [typed url]; deliberately not hooked)
 //   -[IGPhoto size]                              {CGSize=dd}16@0:8   (original media size, px)
 //   -[IGPhoto _smartfetchImageURLForContainerWidth:scaleFactor:cdnAllowList:qplLogger:
 //             loggingRequestId:allowedLevelOfLinearUnderfetch:] @64@0:8d16d24@32@40q48d56
@@ -14,6 +13,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <Photos/Photos.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <pthread.h>
@@ -173,7 +173,8 @@ void InstagramHighResImages_SetMode(int mode) {
 }
 
 int InstagramHighResImages_CycleMode(void) {
-    int next = (g_hiResMode + 1) % 3;   // Off → Auto → Manual → Off
+    // Auto (1) disabled — manual on-click "view" only. Toggle Off(0) ↔ Manual(2).
+    int next = (g_hiResMode == 2) ? 0 : 2;
     InstagramHighResImages_SetMode(next);
     return next;
 }
@@ -207,6 +208,16 @@ static double MaxTargetWidth(id photo, double requested) {
     return MAX(requested, MAX(OriginalWidthPx(photo), kMaxRequestPx));
 }
 
+// Auto-mode swap with a type guarantee: the largest URL replaces the original result only when it is the
+// same class. Returning a different class crashed launch: -[IGPhoto imageURLForWidth:] returns an NSURL
+// ([[self imageTypedURLForWidth:] url], 80 call sites in Instagram) and got an IGImageURL back.
+static id UpgradeOrOriginal(id photo, id orig, _Atomic long long *counter) {
+    id b = RecordFullScreenPhoto(photo);
+    if (g_hiResMode != 1 || !b || !orig || ![b isKindOfClass:[orig class]]) return orig;
+    atomic_fetch_add(counter, 1);
+    return b;
+}
+
 // ---------------------------------------------------------------------------
 // Fix 1: SmartFetch — no underfetch, request a box at least as wide as the original upload.
 // ---------------------------------------------------------------------------
@@ -214,16 +225,15 @@ typedef id (*SmartFetchIMP)(id, SEL, double, double, id, id, NSInteger, double);
 static SmartFetchIMP orig_smartfetch = NULL;
 static id Hook_SmartFetch(id self, SEL _cmd, double containerWidth, double scaleFactor,
                           id cdnAllowList, id qplLogger, NSInteger loggingRequestId, double underfetch) {
-    if (g_hiResMode && containerWidth >= MinUpgradeWidth()) { id b = RecordFullScreenPhoto(self); if (g_hiResMode == 1 && b) { atomic_fetch_add(&g_cntSmartFetch, 1); return b; } }
-    return RecordResult(orig_smartfetch(self, _cmd, containerWidth, scaleFactor, cdnAllowList, qplLogger, loggingRequestId, underfetch));
+    id o = RecordResult(orig_smartfetch(self, _cmd, containerWidth, scaleFactor, cdnAllowList, qplLogger, loggingRequestId, underfetch));
+    return (g_hiResMode && containerWidth >= MinUpgradeWidth()) ? UpgradeOrOriginal(self, o, &g_cntSmartFetch) : o;
 }
 
 // ---------------------------------------------------------------------------
-// Fix 3: candidate pickers — ask for the max so Instagram's own picker returns its largest
-// image_versions2 candidate (we never build URLs ourselves).
+// Fix 3: typed candidate pickers. -imageURLForWidth: / -imageURLForSize: are NOT hooked: they return
+// NSURL and call these typed getters through objc_msgSend, so they pick up the upgrade on their own.
 // ---------------------------------------------------------------------------
 typedef id (*WidthIMP)(id, SEL, double);
-static WidthIMP orig_imageURLForWidth = NULL;
 static WidthIMP orig_imageTypedURLForWidth = NULL;
 static WidthIMP orig_coverImageTypedURLForWidth = NULL;
 
@@ -232,21 +242,16 @@ static inline double HiResWidth(id self, double width) {
     atomic_fetch_add(&g_cntWidth, 1);
     return MaxTargetWidth(self, width);
 }
-static id Hook_ImageURLForWidth(id self, SEL _cmd, double w) {
-    if (g_hiResMode && w >= MinUpgradeWidth()) { id b = RecordFullScreenPhoto(self); if (g_hiResMode == 1 && b) { atomic_fetch_add(&g_cntWidth, 1); return b; } }
-    return RecordResult(orig_imageURLForWidth(self, _cmd, w));
-}
 static id Hook_ImageTypedURLForWidth(id self, SEL _cmd, double w) {
-    if (g_hiResMode && w >= MinUpgradeWidth()) { id b = RecordFullScreenPhoto(self); if (g_hiResMode == 1 && b) { atomic_fetch_add(&g_cntWidth, 1); return b; } }
-    return RecordResult(orig_imageTypedURLForWidth(self, _cmd, w));
+    id o = RecordResult(orig_imageTypedURLForWidth(self, _cmd, w));
+    return (g_hiResMode && w >= MinUpgradeWidth()) ? UpgradeOrOriginal(self, o, &g_cntWidth) : o;
 }
 static id Hook_CoverImageTypedURLForWidth(id self, SEL _cmd, double w) {
-    if (g_hiResMode && w >= MinUpgradeWidth()) { id b = RecordFullScreenPhoto(self); if (g_hiResMode == 1 && b) { atomic_fetch_add(&g_cntWidth, 1); return b; } }
-    return RecordResult(orig_coverImageTypedURLForWidth(self, _cmd, w));
+    id o = RecordResult(orig_coverImageTypedURLForWidth(self, _cmd, w));
+    return (g_hiResMode && w >= MinUpgradeWidth()) ? UpgradeOrOriginal(self, o, &g_cntWidth) : o;
 }
 
 typedef id (*SizeIMP)(id, SEL, CGSize);
-static SizeIMP orig_imageURLForSize = NULL;
 static SizeIMP orig_imageTypedURLForSize = NULL;
 
 static inline CGSize HiResSize(id self, CGSize s) {
@@ -255,13 +260,9 @@ static inline CGSize HiResSize(id self, CGSize s) {
     double k = MaxTargetWidth(self, s.width) / s.width;   // keep aspect ratio
     return CGSizeMake(s.width * k, s.height * k);
 }
-static id Hook_ImageURLForSize(id self, SEL _cmd, CGSize s) {
-    if (g_hiResMode && s.width >= MinUpgradeWidth()) { id b = RecordFullScreenPhoto(self); if (g_hiResMode == 1 && b) { atomic_fetch_add(&g_cntSize, 1); return b; } }
-    return RecordResult(orig_imageURLForSize(self, _cmd, s));
-}
 static id Hook_ImageTypedURLForSize(id self, SEL _cmd, CGSize s) {
-    if (g_hiResMode && s.width >= MinUpgradeWidth()) { id b = RecordFullScreenPhoto(self); if (g_hiResMode == 1 && b) { atomic_fetch_add(&g_cntSize, 1); return b; } }
-    return RecordResult(orig_imageTypedURLForSize(self, _cmd, s));
+    id o = RecordResult(orig_imageTypedURLForSize(self, _cmd, s));
+    return (g_hiResMode && s.width >= MinUpgradeWidth()) ? UpgradeOrOriginal(self, o, &g_cntSize) : o;
 }
 
 // ---------------------------------------------------------------------------
@@ -413,6 +414,100 @@ static void PerformHiResFetch(void) {
     PerformWebFallback(pk, localW);                 // Step 2: web fallback (async, applies only if bigger)
 }
 
+// ---------------------------------------------------------------------------
+// Long-press SAVE: write the source-res photo(s) of the current post to the Photos library.
+// Web API (media/<pk>/info) is the source of truth; saves the ORIGINAL JPEG bytes losslessly
+// (PHAssetCreationRequest addResourceWithType:photo data:), iterating carousel_media so a
+// multi-photo post saves every slide. Add-only Photos permission; videos (media_type 2) skipped.
+// ---------------------------------------------------------------------------
+static void SaveImageDataToPhotos(NSData *data, NSString *pk, double w, double h) {
+    if (!data.length) return;
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        PHAssetCreationRequest *req = [PHAssetCreationRequest creationRequestForAsset];
+        [req addResourceWithType:PHAssetResourceTypePhoto data:data options:nil];
+    } completionHandler:^(BOOL success, NSError *error) {
+        HiResLogLine([NSString stringWithFormat:@"save pk=%@ %.0fx%.0f bytes=%lu ok=%d err=%@",
+                      pk ?: @"?", w, h, (unsigned long)data.length, success, error.localizedDescription ?: @"-"]);
+    }];
+}
+
+static void FetchAndSaveAll(NSString *pk) {
+    if (!pk.length) return;
+    NSString *urlStr = [NSString stringWithFormat:@"https://www.instagram.com/api/v1/media/%@/info/", pk];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+    [req setValue:kWebAppID forHTTPHeaderField:@"X-IG-App-ID"];
+    [req setValue:HiRes_CSRFTokenFromJar() forHTTPHeaderField:@"X-CSRFToken"];
+    [req setValue:@"https://www.instagram.com/" forHTTPHeaderField:@"Referer"];
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        long code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (long)[(NSHTTPURLResponse *)resp statusCode] : -1;
+        NSDictionary *root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+        NSArray *items = [root isKindOfClass:[NSDictionary class]] ? root[@"items"] : nil;
+        NSDictionary *item0 = ([items isKindOfClass:[NSArray class]] && items.count) ? items[0] : nil;
+        if (![item0 isKindOfClass:[NSDictionary class]]) {
+            HiResLogLine([NSString stringWithFormat:@"save fetch pk=%@ status=%ld no-item", pk, code]);
+            return;
+        }
+        NSArray *carousel = item0[@"carousel_media"];
+        NSArray *nodes = ([carousel isKindOfClass:[NSArray class]] && carousel.count) ? carousel : @[item0];
+        HiResLogLine([NSString stringWithFormat:@"save fetch pk=%@ status=%ld nodes=%lu", pk, code, (unsigned long)nodes.count]);
+        for (NSDictionary *node in nodes) {
+            if (![node isKindOfClass:[NSDictionary class]]) continue;
+            NSInteger mt = [node[@"media_type"] respondsToSelector:@selector(integerValue)] ? [node[@"media_type"] integerValue] : 1;
+            if (mt == 2) continue;   // skip videos — photos only
+            double w = 0.0, h = 0.0;
+            NSDictionary *cand = WebLargestCandidate(node, &w, &h);
+            NSString *u = [cand[@"url"] isKindOfClass:[NSString class]] ? cand[@"url"] : nil;
+            NSURL *nurl = u.length ? [NSURL URLWithString:u] : nil;
+            if (!nurl) continue;   // URLWithString: returns nil on a malformed URL → dataTaskWithURL:nil would throw
+            NSURLSessionDataTask *dl = [[NSURLSession sharedSession] dataTaskWithURL:nurl
+                completionHandler:^(NSData *imgData, NSURLResponse *r2, NSError *e2) {
+                if (imgData.length) SaveImageDataToPhotos(imgData, pk, w, h);
+                else HiResLogLine([NSString stringWithFormat:@"save dl-fail pk=%@ %.0fx%.0f err=%@", pk, w, h, e2.localizedDescription ?: @"-"]);
+            }];
+            [dl resume];
+        }
+    }];
+    [task resume];
+}
+
+static void SaveSourcePhotosToLibrary(NSString *pk) {
+    if (!pk.length) return;
+    if (@available(iOS 14.0, *)) {
+        [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus status) {
+            if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) FetchAndSaveAll(pk);
+            else HiResLogLine([NSString stringWithFormat:@"save denied status=%ld pk=%@", (long)status, pk]);
+        }];
+    } else {
+        [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus status) {
+            if (status == PHAuthorizationStatusAuthorized) FetchAndSaveAll(pk);
+            else HiResLogLine([NSString stringWithFormat:@"save denied(legacy) status=%ld pk=%@", (long)status, pk]);
+        }];
+    }
+}
+
+@interface HiResButtonHandler : NSObject
+- (void)onLongPress:(UILongPressGestureRecognizer *)g;
+@end
+@implementation HiResButtonHandler
+- (void)onLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    NSString *pk = nil;
+    pthread_mutex_lock(&g_lastURLMtx); pk = g_lastPk; pthread_mutex_unlock(&g_lastURLMtx);
+    if (@available(iOS 10.0, *)) {
+        UINotificationFeedbackGenerator *fb = [[UINotificationFeedbackGenerator alloc] init];
+        [fb notificationOccurred:UINotificationFeedbackTypeSuccess];
+    }
+    [g_fetchBtn setTitle:@"⤓" forState:UIControlStateNormal];   // brief ack; restored below
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [g_fetchBtn setTitle:@"HD" forState:UIControlStateNormal];
+    });
+    HiResLogLine([NSString stringWithFormat:@"long-press save pk=%@", pk ?: @"?"]);
+    SaveSourcePhotosToLibrary(pk);
+}
+@end
+static HiResButtonHandler *g_btnHandler = nil;
+
 // Create (once) / show / hide the floating Fetch button on the main thread; visible only in Manual mode.
 static void UpdateFetchButton(void) {
     if (g_hiResMode != 2) { g_fetchWindow.hidden = YES; return; }
@@ -440,6 +535,12 @@ static void UpdateFetchButton(void) {
             }] forControlEvents:UIControlEventTouchUpInside];
         }
         [g_fetchWindow.rootViewController.view addSubview:g_fetchBtn];
+
+        // Long-press the "view" button → save every source-res photo of the current post to Photos.
+        g_btnHandler = [[HiResButtonHandler alloc] init];
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:g_btnHandler action:@selector(onLongPress:)];
+        lp.minimumPressDuration = 0.5;
+        [g_fetchBtn addGestureRecognizer:lp];
     }
     g_fetchWindow.hidden = NO;
 }
@@ -467,10 +568,8 @@ static void ApplyHighResImageSwizzles(void) {
     Class photo = objc_getClass("IGPhoto");
     Swizzle(photo, "_smartfetchImageURLForContainerWidth:scaleFactor:cdnAllowList:qplLogger:loggingRequestId:allowedLevelOfLinearUnderfetch:",
             (IMP)Hook_SmartFetch, (IMP *)&orig_smartfetch);
-    Swizzle(photo, "imageURLForWidth:", (IMP)Hook_ImageURLForWidth, (IMP *)&orig_imageURLForWidth);
     Swizzle(photo, "imageTypedURLForWidth:", (IMP)Hook_ImageTypedURLForWidth, (IMP *)&orig_imageTypedURLForWidth);
     Swizzle(photo, "coverImageTypedURLForWidth:", (IMP)Hook_CoverImageTypedURLForWidth, (IMP *)&orig_coverImageTypedURLForWidth);
-    Swizzle(photo, "imageURLForSize:", (IMP)Hook_ImageURLForSize, (IMP *)&orig_imageURLForSize);
     Swizzle(photo, "imageTypedURLForSize:", (IMP)Hook_ImageTypedURLForSize, (IMP *)&orig_imageTypedURLForSize);
 
     Swizzle(objc_getClass("IGImageURL"), "scansProfile", (IMP)Hook_ImageURL_ScansProfile, (IMP *)&orig_imageURL_scansProfile);
@@ -481,16 +580,16 @@ static void ApplyHighResImageSwizzles(void) {
 
 __attribute__((constructor))
 static void InstagramHighResImagesInit(void) {
-    // All three modes live & on-demand: 0=Off, 1=Auto (every full-screen photo), 2=Manual (HD button).
+    // Auto (1) disabled for stability — only 0=Off and 2=Manual (tap = view source, long-press = save) are active.
     int m = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
-    g_hiResMode = (m == 1 || m == 2) ? m : 0;
+    g_hiResMode = (m == 2) ? 2 : 0;
     // Keep the mode live when the main tweak's HUD button writes the shared key (same process); show/hide the
     // Manual Fetch button to match.
     [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
                                                       object:nil queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *n) {
         int mm = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
-        g_hiResMode = (mm == 1 || mm == 2) ? mm : 0;
+        g_hiResMode = (mm == 2) ? 2 : 0;
         UpdateFetchButton();
     }];
     ApplyHighResImageSwizzles();

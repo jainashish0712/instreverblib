@@ -1191,8 +1191,8 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 - (void)imagesTapped {
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [feedback impactOccurred];
-    // Cycle all three on-demand: Off(0) → Auto(1, every photo) → Manual(2, HD button) → Off.
-    NSInteger m = ([[NSUserDefaults standardUserDefaults] integerForKey:kHiResModeKey] + 1) % 3;
+    // Auto disabled — toggle Off(0) ↔ Manual(2). Manual: tap HD = view source res, long-press HD = save to Photos.
+    NSInteger m = ([[NSUserDefaults standardUserDefaults] integerForKey:kHiResModeKey] == 2) ? 0 : 2;
     [[NSUserDefaults standardUserDefaults] setInteger:m forKey:kHiResModeKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self.imagesBtn setTitle:HiResModeName(m) forState:UIControlStateNormal];

@@ -29,7 +29,7 @@ NSString * const kInstagramDash1440pStateDidChangeNotification = @"kInstagramDas
 
 static InstagramDash1440pMode g_dashMode = InstagramDash1440pMode_MaxResolution;
 // Cached REAL (un-spoofed) network type. true = cellular. Refreshed at launch and on every foreground.
-// In the default Max-Resolution mode we enforce 1440p only on Wi-Fi and leave cellular untouched.
+// Max-Resolution ignores it (cellular behaves exactly like Wi-Fi); only Cellular-Low-Start reads it.
 static std::atomic<bool> g_isCellular{false};
 static BOOL g_isActual1440p = NO;
 static NSString *g_currentQuality = @"1440p";
@@ -88,6 +88,16 @@ static NSString *ProfSummaryString(void) {
         g_storyProg.load(), g_storyHDForced.load()];
 }
 
+// Appends one line to Documents/Instagram1440p.log, capped at ~1 MB (truncate instead of append).
+static void AppendDashLogLine(NSString *text) {
+    NSString *line = [text stringByAppendingString:@"\n"];
+    NSString *path = InstagramDash1440p_GetLogFilePath();
+    NSNumber *sz = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileSize];
+    const char *mode = (sz && sz.unsignedLongLongValue > (1024ULL * 1024ULL)) ? "w" : "a";
+    FILE *f = fopen(path.UTF8String, mode);
+    if (f) { fputs(line.UTF8String, f); fclose(f); }
+}
+
 static void ProfFlushIfDue(void) {
     static std::atomic<long long> s_lastFlush{0};
     long long now = (long long)ProfTicks();
@@ -97,13 +107,7 @@ static void ProfFlushIfDue(void) {
     if (now - last < twoSecTicks) return;
     if (!s_lastFlush.compare_exchange_strong(last, now)) return;
 
-    NSString *line = [ProfSummaryString() stringByAppendingString:@"\n"];
-    NSString *path = InstagramDash1440p_GetLogFilePath();
-    // Cap this temporary [PROF]/[STORY] log at ~1 MB (truncate instead of append) so it can't grow unbounded.
-    NSNumber *sz = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileSize];
-    const char *mode = (sz && sz.unsignedLongLongValue > (1024ULL * 1024ULL)) ? "w" : "a";
-    FILE *f = fopen(path.UTF8String, mode);
-    if (f) { fputs(line.UTF8String, f); fclose(f); }
+    AppendDashLogLine(ProfSummaryString());
 }
 
 // [PROF] Public accessor so the HUD can show the live summary without a file pull.
@@ -126,7 +130,7 @@ InstagramDash1440pMode InstagramDash1440p_GetMode(void) {
 // "enabled" on cellular yet must NOT spoof (we want Instagram to see the real cellular link).
 static BOOL ShouldSpoofWifi(void) {
     switch (InstagramDash1440p_GetMode()) {
-        case InstagramDash1440pMode_MaxResolution:      return !g_isCellular.load();  // spoof on Wi-Fi only
+        case InstagramDash1440pMode_MaxResolution:      return YES;                   // no limits: cellular looks like Wi-Fi
         case InstagramDash1440pMode_CellularSpoof1080p: return YES;                   // its whole purpose
         case InstagramDash1440pMode_CellularLowStart:   return NO;                    // want real cellular
         case InstagramDash1440pMode_Disabled:
@@ -191,8 +195,8 @@ BOOL InstagramDash1440p_IsEnabled(void) {
     InstagramDash1440pMode mode = g_dashMode;
     pthread_mutex_unlock(&g_stateMutex);
     switch (mode) {
-        // Max: force 1440p on Wi-Fi only; cellular is left untouched (stock).
-        case InstagramDash1440pMode_MaxResolution:      return !g_isCellular.load();
+        // Max: no limits, force 1440p/1080p on Wi-Fi AND cellular alike.
+        case InstagramDash1440pMode_MaxResolution:      return YES;
         case InstagramDash1440pMode_CellularSpoof1080p: return YES;
         // Cellular-Low-Start: act only on cellular (force lowest start, then free ABR); Wi-Fi is stock.
         case InstagramDash1440pMode_CellularLowStart:   return g_isCellular.load();
@@ -798,6 +802,7 @@ static const char kDashTargetRepKey = 0;
 @property (nonatomic, assign) InstagramDash1440pMode mode;
 @property (nonatomic, strong) id targetRep;
 @property (nonatomic, strong) NSArray *representations;  // == @[ targetRep ]
+@property (nonatomic, strong) NSArray *sourceReps;       // the real ladder targetRep was chosen from
 @end
 @implementation InstagramDashPlaylistCacheEntry
 @end
@@ -819,11 +824,18 @@ static BOOL ContainsLiveRepresentation(NSArray *reps) {
 // passes the representations it already fetched, so no new hooked message sends are
 // introduced (avoids the autopsy-#1 recursion). Thread-safe via associated objects:
 // a concurrent populate just recomputes the same result.
-static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *origReps, BOOL isPrefetch) {
+// isSourceLadder: origReps is the playlist's REAL video ladder (only the _representationsForVideoTrack hook
+// passes YES; every other caller sees the already-collapsed @[target]). FNF changes that ladder after the
+// first pick: FNFDashPlaylistManager -manifestFetched: -> -[FNFDashPlaylist updateWithMediaPresentationDescription:
+// playbackTime:], plus removeRepresentationWithId:/disableRepresentationWithId: (IG 445). A pick made from the
+// old ladder (e.g. 720p, before the 1080p rep arrived) must not stay locked, so a changed ladder re-picks.
+static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *origReps, BOOL isPrefetch, BOOL isSourceLadder) {
     if (!owner) return nil;
     InstagramDash1440pMode mode = InstagramDash1440p_GetMode();
     InstagramDashPlaylistCacheEntry *entry = objc_getAssociatedObject(owner, &kDashTargetRepKey);
-    if (entry && entry.mode == mode) {
+    BOOL sameLadder = !isSourceLadder || ![origReps isKindOfClass:[NSArray class]] ||
+                      origReps == entry.sourceReps || [origReps isEqualToArray:entry.sourceReps];
+    if (entry && entry.mode == mode && sameLadder) {
         return entry;  // cache hit
     }
     if (!origReps || ![origReps isKindOfClass:[NSArray class]] || origReps.count == 0) {
@@ -838,11 +850,27 @@ static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *orig
     if (!chosen) {
         return entry;
     }
+    BOOL repick = (entry != nil);
     entry = [[InstagramDashPlaylistCacheEntry alloc] init];
     entry.mode = mode;
     entry.targetRep = chosen;
     entry.representations = @[ chosen ];
+    entry.sourceReps = origReps;
     objc_setAssociatedObject(owner, &kDashTargetRepKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    // One line per pick: the full ladder the reel offered and what was locked. If a reel still plays 720p,
+    // this shows whether its manifest had a 1080p rep at all (server-side) or the lock missed it.
+    NSMutableArray *ladder = [NSMutableArray array];
+    for (id r in origReps) {
+        if (IsAudioRepresentation(r)) continue;
+        CGSize s = GetRepresentationPixelDimensions(r);
+        [ladder addObject:[NSString stringWithFormat:@"%.0fx%.0f@%llukbps", s.width, s.height, GetRepresentationBitrate(r) / 1000]];
+    }
+    CGSize cs = GetRepresentationPixelDimensions(chosen);
+    NSString *line = [NSString stringWithFormat:@"%@ [REEL] %@ mode=%ld cellular=%d ladder=[%@] chosen=%.0fx%.0f",
+                      [NSDate date], repick ? @"repick" : @"pick", (long)mode, g_isCellular.load() ? 1 : 0,
+                      [ladder componentsJoinedByString:@" "], cs.width, cs.height];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ AppendDashLogLine(line); });
     return entry;
 }
 
@@ -1077,7 +1105,7 @@ static id Hook_ABR_SelectQualitySeqIndices(id self, SEL _cmd, NSArray *represent
             }
         }
         if (!owner) owner = representations;
-        InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(owner, representations, NO);
+        InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(owner, representations, NO, NO);
         if (entry && entry.targetRep) {
             return entry.targetRep;
         }
@@ -1111,7 +1139,7 @@ static NSArray * Hook_Playlist_RepresentationsForTrack(id self, SEL _cmd, NSInte
         return origReps;
     }
 
-    InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO);
+    InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO, NO);
     // Collapse to the single target (quality lock) for every enabled mode EXCEPT Cellular-Low-Start,
     // which keeps the full ladder so ABR can climb freely after its forced low start.
     if (entry && entry.representations && entry.mode != InstagramDash1440pMode_CellularLowStart) {
@@ -1132,7 +1160,7 @@ static NSArray * Hook_Playlist_AllRepresentationsForTrack(id self, SEL _cmd, NSI
         return origReps;
     }
 
-    InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO);
+    InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO, NO);
     // Collapse to the single target (quality lock) for every enabled mode EXCEPT Cellular-Low-Start,
     // which keeps the full ladder so ABR can climb freely after its forced low start.
     if (entry && entry.representations && entry.mode != InstagramDash1440pMode_CellularLowStart) {
@@ -1153,7 +1181,7 @@ static NSArray * Hook_Playlist_RepresentationsForVideoTrack(id self, SEL _cmd) {
         return origReps;
     }
 
-    InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, YES);
+    InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, YES, YES);
     // Collapse to the single target (quality lock) for every enabled mode EXCEPT Cellular-Low-Start,
     // which keeps the full ladder so ABR can climb freely after its forced low start.
     if (entry && entry.representations && entry.mode != InstagramDash1440pMode_CellularLowStart) {
@@ -1179,7 +1207,7 @@ static id Hook_Playlist_DefaultRepresentationForTrack(id self, SEL _cmd, NSInteg
             reps = ((NSArray *(*)(id, SEL))objc_msgSend)(self, @selector(_representationsForVideoTrack));
         }
         if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
-            InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES);
+            InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES, NO);
             // Force Chunk 0 to the target for every enabled mode: Max/CellSpoof lock the high rep from the
             // first segment; Cellular-Low-Start forces the lowest rep (fast start, then free ABR).
             if (entry && entry.targetRep) {
@@ -1207,7 +1235,7 @@ static void Hook_Playlist_SetDefaultRepresentationTrack(id self, SEL _cmd, id re
             reps = ((NSArray *(*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(allRepresentationsForTrack:), 0);
         }
         if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
-            InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES);
+            InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES, NO);
             if (entry && entry.targetRep) {
                 rep = entry.targetRep;  // override default rep to the target for every enabled mode
             }
