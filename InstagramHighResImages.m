@@ -473,6 +473,14 @@ static void FetchAndSaveAll(NSString *pk) {
 
 static void SaveSourcePhotosToLibrary(NSString *pk) {
     if (!pk.length) return;
+    // iOS SIGABRTs an app the instant it touches the Photos add/authorization API without a usage-description
+    // key in the HOST Info.plist. Instagram ships one, but guard anyway so a missing key degrades to a log line
+    // instead of crashing — the save is user-initiated (long-press), so bailing here costs nothing else.
+    if (![[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"] &&
+        ![[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"]) {
+        HiResLogLine([NSString stringWithFormat:@"save skipped: host plist has no NSPhotoLibraryAddUsageDescription pk=%@", pk ?: @"?"]);
+        return;
+    }
     if (@available(iOS 14.0, *)) {
         [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus status) {
             if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) FetchAndSaveAll(pk);
@@ -566,8 +574,16 @@ static void ApplyHighResImageSwizzles(void) {
     pthread_mutex_lock(&mtx);
 
     Class photo = objc_getClass("IGPhoto");
-    Swizzle(photo, "_smartfetchImageURLForContainerWidth:scaleFactor:cdnAllowList:qplLogger:loggingRequestId:allowedLevelOfLinearUnderfetch:",
-            (IMP)Hook_SmartFetch, (IMP *)&orig_smartfetch);
+    // The 8-argument _smartfetch hook is the only hooked method whose ARM64 register layout isn't trivially
+    // obvious (CLAUDE.md bug #2 territory — a wrong layout corrupts the frame and crashes). It is NOT needed
+    // for the Manual feature: the typed-URL getters below already capture the on-screen photo's pk. So it stays
+    // OFF unless explicitly turned on via the "InstagramHighResImages_smartfetch" default (flip without a
+    // rebuild, per the least-roundtrips rule). Held off, the worst case when enabling the feature is "HD does
+    // nothing", never a crash.
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramHighResImages_smartfetch"]) {
+        Swizzle(photo, "_smartfetchImageURLForContainerWidth:scaleFactor:cdnAllowList:qplLogger:loggingRequestId:allowedLevelOfLinearUnderfetch:",
+                (IMP)Hook_SmartFetch, (IMP *)&orig_smartfetch);
+    }
     Swizzle(photo, "imageTypedURLForWidth:", (IMP)Hook_ImageTypedURLForWidth, (IMP *)&orig_imageTypedURLForWidth);
     Swizzle(photo, "coverImageTypedURLForWidth:", (IMP)Hook_CoverImageTypedURLForWidth, (IMP *)&orig_coverImageTypedURLForWidth);
     Swizzle(photo, "imageTypedURLForSize:", (IMP)Hook_ImageTypedURLForSize, (IMP *)&orig_imageTypedURLForSize);
@@ -583,24 +599,30 @@ static void InstagramHighResImagesInit(void) {
     // Auto (1) disabled for stability — only 0=Off and 2=Manual (tap = view source, long-press = save) are active.
     int m = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
     g_hiResMode = (m == 2) ? 2 : 0;
-    // Keep the mode live when the main tweak's HUD button writes the shared key (same process); show/hide the
-    // Manual Fetch button to match.
+    // BOOT SAFETY: the IGPhoto / IGImageURL hooks are the only code here that runs against Instagram's own
+    // objects, and they fire on the very first feed render — i.e. during boot. Installing them at launch
+    // regardless of mode is what can take the app down before the HUD ever appears. Gate every install on
+    // Manual so a default (Off) launch never touches IG at all: it is then byte-identical to this file being
+    // absent from the build. The hooks go live only once the user turns the feature on (and stay installed —
+    // in Off they pass straight through, so turning it back off is safe without un-swizzling).
     [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
                                                       object:nil queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *n) {
         int mm = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
         g_hiResMode = (mm == 2) ? 2 : 0;
+        if (g_hiResMode == 2) ApplyHighResImageSwizzles();   // install on enable (idempotent)
         UpdateFetchButton();
     }];
-    ApplyHighResImageSwizzles();
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification * _Nonnull note) {
-        ApplyHighResImageSwizzles();
+        if (g_hiResMode == 2) ApplyHighResImageSwizzles();   // re-assert only while enabled
         UpdateFetchButton();
     }];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        ApplyHighResImageSwizzles();
-        UpdateFetchButton();
-    });
+    if (g_hiResMode == 2) {   // already enabled from a previous session: install once IG classes are up
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            ApplyHighResImageSwizzles();
+            UpdateFetchButton();
+        });
+    }
 }

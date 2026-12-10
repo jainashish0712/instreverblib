@@ -10,7 +10,7 @@ echo "Building $OUT for arm64 iOS..."
 
 SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo "")
 
-FRAMEWORKS="-framework Foundation -framework AVFoundation -framework AudioToolbox -framework MediaToolbox -framework CoreMedia -framework UIKit -framework CoreGraphics -framework QuartzCore -framework MediaPlayer -framework SystemConfiguration -framework Network -framework Photos"
+FRAMEWORKS="-framework Foundation -framework AVFoundation -framework AudioToolbox -framework MediaToolbox -framework CoreMedia -framework UIKit -framework CoreGraphics -framework QuartzCore -framework MediaPlayer -framework SystemConfiguration -framework Network -weak_framework Photos"
 
 if [ -n "$SDK_PATH" ]; then
     xcrun -sdk iphoneos clang -dynamiclib -arch arm64 -arch arm64e \
@@ -18,14 +18,14 @@ if [ -n "$SDK_PATH" ]; then
         -isysroot "$SDK_PATH" \
         $FRAMEWORKS \
         -O3 -fobjc-arc \
-        fishhook.c InstagramReverb.m InstagramReverbUI.m InstagramWifiSpoofer.m InstagramDash1440p.mm -lc++ \
+        fishhook.c InstagramReverb.m InstagramReverbUI.m InstagramWifiSpoofer.m InstagramDash1440p.mm InstagramHighResImages.m -lc++ \
         -o "$OUT"
 else
     echo "Using direct clang..."
     clang -dynamiclib -target arm64-apple-ios14.0 \
         $FRAMEWORKS \
         -O3 -fobjc-arc \
-        fishhook.c InstagramReverb.m InstagramReverbUI.m InstagramWifiSpoofer.m InstagramDash1440p.mm -lc++ \
+        fishhook.c InstagramReverb.m InstagramReverbUI.m InstagramWifiSpoofer.m InstagramDash1440p.mm InstagramHighResImages.m -lc++ \
         -o "$OUT"
 fi
 
