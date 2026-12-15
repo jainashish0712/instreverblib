@@ -24,6 +24,9 @@
 //   0 = Off, 1 = Max (largest of both arrays), 2 = Orig (originalImageVersions only), 3 = Proc (processedImageVersions only)
 static NSString * const kHighResDefaultsKey = @"InstagramHighResImages_mode";
 static volatile int g_hiResMode = 0;
+// Hooks are installed only after the user toggles Manual IN THIS SESSION — never from saved state at launch.
+// This is what makes a launch unable to crash from a hook even if Manual was left on last time.
+static volatile BOOL g_activated = NO;
 
 // Upper bound we ask Instagram's own pickers for. Larger than any candidate IG serves today
 // (1080 / 1440 wide), so the picker returns its largest variant; bounded so we never send
@@ -596,33 +599,30 @@ static void ApplyHighResImageSwizzles(void) {
 
 __attribute__((constructor))
 static void InstagramHighResImagesInit(void) {
-    // Auto (1) disabled for stability — only 0=Off and 2=Manual (tap = view source, long-press = save) are active.
+    // BOOT SAFETY (hard guarantee): never install the IGPhoto / IGImageURL hooks at launch — not even when
+    // Manual was left enabled last session. Those hooks are the only code here that runs against Instagram's
+    // own objects, and they fire during the first feed render (i.e. at boot). So we FORCE every launch to start
+    // in Off and install the hooks ONLY after the user actively toggles Manual in this session (tracked by
+    // g_activated). A launch therefore can never crash from a hook, whatever the saved state.
+    // Trade-off: the feature arms per session — flip Manual on once after each app start.
     int m = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
-    g_hiResMode = (m == 2) ? 2 : 0;
-    // BOOT SAFETY: the IGPhoto / IGImageURL hooks are the only code here that runs against Instagram's own
-    // objects, and they fire on the very first feed render — i.e. during boot. Installing them at launch
-    // regardless of mode is what can take the app down before the HUD ever appears. Gate every install on
-    // Manual so a default (Off) launch never touches IG at all: it is then byte-identical to this file being
-    // absent from the build. The hooks go live only once the user turns the feature on (and stay installed —
-    // in Off they pass straight through, so turning it back off is safe without un-swizzling).
+    if (m == 2) {   // persisted Manual would otherwise auto-arm at boot — reset so this launch starts clean (Off).
+        [[NSUserDefaults standardUserDefaults] setInteger:0 forKey:kHighResDefaultsKey];
+    }
+    g_hiResMode = 0;
+
     [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
                                                       object:nil queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *n) {
         int mm = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
         g_hiResMode = (mm == 2) ? 2 : 0;
-        if (g_hiResMode == 2) ApplyHighResImageSwizzles();   // install on enable (idempotent)
+        if (g_hiResMode == 2) { g_activated = YES; ApplyHighResImageSwizzles(); }   // arm only on a live in-session toggle
         UpdateFetchButton();
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification * _Nonnull note) {
-        if (g_hiResMode == 2) ApplyHighResImageSwizzles();   // re-assert only while enabled
+        if (g_activated) ApplyHighResImageSwizzles();   // re-assert ONLY if armed this session; never from saved state
         UpdateFetchButton();
     }];
-    if (g_hiResMode == 2) {   // already enabled from a previous session: install once IG classes are up
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            ApplyHighResImageSwizzles();
-            UpdateFetchButton();
-        });
-    }
 }

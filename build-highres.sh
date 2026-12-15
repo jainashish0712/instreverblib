@@ -10,7 +10,7 @@ set -e
 echo "Building InstagramHighResImages.dylib (standalone) for arm64 iOS..."
 
 SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo "")
-FRAMEWORKS="-framework Foundation -framework UIKit -framework CoreGraphics"
+FRAMEWORKS="-framework Foundation -framework UIKit -framework CoreGraphics -weak_framework Photos"
 
 if [ -n "$SDK_PATH" ]; then
     xcrun -sdk iphoneos clang -dynamiclib -arch arm64 -arch arm64e \

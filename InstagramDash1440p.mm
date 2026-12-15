@@ -29,7 +29,7 @@ NSString * const kInstagramDash1440pStateDidChangeNotification = @"kInstagramDas
 
 static InstagramDash1440pMode g_dashMode = InstagramDash1440pMode_MaxResolution;
 // Cached REAL (un-spoofed) network type. true = cellular. Refreshed at launch and on every foreground.
-// Max-Resolution ignores it (cellular behaves exactly like Wi-Fi); only Cellular-Low-Start reads it.
+// Still read for the Wi-Fi spoofer and the DASH log; mode selection no longer branches on it.
 static std::atomic<bool> g_isCellular{false};
 static BOOL g_isActual1440p = NO;
 static NSString *g_currentQuality = @"1440p";
@@ -126,13 +126,13 @@ InstagramDash1440pMode InstagramDash1440p_GetMode(void) {
     return mode;
 }
 
-// Whether the Wi-Fi spoofer should be active. Kept separate from IsEnabled(): Cellular-Low-Start is
-// "enabled" on cellular yet must NOT spoof (we want Instagram to see the real cellular link).
+// Whether the Wi-Fi spoofer should be active. Kept separate from IsEnabled(): Lowest-Quality is
+// enabled on every network yet must NOT spoof (it forces the lowest rep regardless, so spoofing is pointless).
 static BOOL ShouldSpoofWifi(void) {
     switch (InstagramDash1440p_GetMode()) {
         case InstagramDash1440pMode_MaxResolution:      return YES;                   // no limits: cellular looks like Wi-Fi
         case InstagramDash1440pMode_CellularSpoof1080p: return YES;                   // its whole purpose
-        case InstagramDash1440pMode_CellularLowStart:   return NO;                    // want real cellular
+        case InstagramDash1440pMode_CellularLowStart:   return NO;                    // forces lowest rep anyway; no spoof
         case InstagramDash1440pMode_Disabled:
         default:                                        return NO;
     }
@@ -183,7 +183,7 @@ NSString *InstagramDash1440p_GetModeName(InstagramDash1440pMode mode) {
         case InstagramDash1440pMode_CellularSpoof1080p:
             return @"Cellular Spoofed to Wi-Fi (1080p for All)";
         case InstagramDash1440pMode_CellularLowStart:
-            return @"Cellular Low-Start (ABR from Lowest)";
+            return @"Lowest Quality (Data Saver, All Networks)";
         case InstagramDash1440pMode_Disabled:
         default:
             return @"Disabled (Instagram Default)";
@@ -198,8 +198,8 @@ BOOL InstagramDash1440p_IsEnabled(void) {
         // Max: no limits, force 1440p/1080p on Wi-Fi AND cellular alike.
         case InstagramDash1440pMode_MaxResolution:      return YES;
         case InstagramDash1440pMode_CellularSpoof1080p: return YES;
-        // Cellular-Low-Start: act only on cellular (force lowest start, then free ABR); Wi-Fi is stock.
-        case InstagramDash1440pMode_CellularLowStart:   return g_isCellular.load();
+        // Lowest-Quality lock (data saver): force the lowest rep on ALL networks (true opposite of Max).
+        case InstagramDash1440pMode_CellularLowStart:   return YES;
         case InstagramDash1440pMode_Disabled:
         default:                                        return NO;
     }
@@ -740,7 +740,7 @@ static id SelectTargetRepresentation_impl(NSArray *representations, BOOL isPrefe
             repHighest = rep;
         }
 
-        // 5. Evaluate general MIN pool (for Cellular-Low-Start: smallest first segment on weak signal)
+        // 5. Evaluate general MIN pool (for Lowest-Quality: the smallest rep to lock onto — data saver)
         if (pixels > 0 && (repLowest == nil || pixels < minPixelsGeneral)) {
             minPixelsGeneral = pixels;
             minBwGeneral = bw;
@@ -764,9 +764,9 @@ static id SelectTargetRepresentation_impl(NSArray *representations, BOOL isPrefe
         chosen = rep1080p ?: repHighestUnder1440 ?: rep1440p ?: representations.firstObject;
         DashLog(@"[Quality Selector] Mode 2 (Cellular Spoof 1080p): Chosen=%@", chosen);
     } else if (mode == InstagramDash1440pMode_CellularLowStart) {
-        // Mode 3: start at the LOWEST rep so playback begins instantly on weak signal; ABR climbs after.
+        // Mode 3: LOCK the LOWEST rep (data saver) — stays low on every network, the opposite of Max.
         chosen = repLowest ?: representations.firstObject;
-        DashLog(@"[Quality Selector] Mode 3 (Cellular Low-Start): Chosen=%@", chosen);
+        DashLog(@"[Quality Selector] Mode 3 (Lowest Quality): Chosen=%@", chosen);
     } else {
         chosen = representations.firstObject;
     }
@@ -987,12 +987,6 @@ static id HandleQualitySelection(id self, SEL _cmd, IMP origImp, const char *cla
         return chosen;
     }
 
-    // Cellular-Low-Start: only Chunk 0 is forced (low) elsewhere; leave ABR free so it climbs from there.
-    if (InstagramDash1440p_GetMode() == InstagramDash1440pMode_CellularLowStart) {
-        if (chosen) CacheRepresentationMetadata(chosen);
-        return chosen;
-    }
-
     // Attempt to locate candidate representations from selector instance
     NSArray *reps = nil;
     if ([self respondsToSelector:@selector(representations)]) {
@@ -1090,9 +1084,8 @@ static id (*orig_ABR_selectQualitySeqIndices)(id self, SEL _cmd, NSArray *repres
 
 static id Hook_ABR_SelectQualitySeqIndices(id self, SEL _cmd, NSArray *representations, std::vector<int> seqIndices, double bandwidth) {
     DashLog(@"[FNFDashABRQualitySelector] _selectQualityFromRepresentations:sequenceIndices:... called with %lu reps", (unsigned long)representations.count);
-    // Cellular-Low-Start leaves ABR free (only Chunk 0 is forced low), so skip forcing here for that mode.
+    // Lowest-Quality locks too, so force the pick for every enabled mode here.
     if (InstagramDash1440p_IsEnabled() &&
-        InstagramDash1440p_GetMode() != InstagramDash1440pMode_CellularLowStart &&
         representations && [representations isKindOfClass:[NSArray class]] && representations.count > 0) {
         // Prefer the playlist as cache owner (stable identity, shared with the getters' cache);
         // fall back to memoizing on the representations array itself.
@@ -1140,9 +1133,9 @@ static NSArray * Hook_Playlist_RepresentationsForTrack(id self, SEL _cmd, NSInte
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO, NO);
-    // Collapse to the single target (quality lock) for every enabled mode EXCEPT Cellular-Low-Start,
-    // which keeps the full ladder so ABR can climb freely after its forced low start.
-    if (entry && entry.representations && entry.mode != InstagramDash1440pMode_CellularLowStart) {
+    // Collapse to the single target (quality lock) for every enabled mode, including Lowest-Quality
+    // (locks the lowest rep so the reel stays low — a true data saver).
+    if (entry && entry.representations) {
         return entry.representations;
     }
     return origReps;
@@ -1161,9 +1154,9 @@ static NSArray * Hook_Playlist_AllRepresentationsForTrack(id self, SEL _cmd, NSI
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO, NO);
-    // Collapse to the single target (quality lock) for every enabled mode EXCEPT Cellular-Low-Start,
-    // which keeps the full ladder so ABR can climb freely after its forced low start.
-    if (entry && entry.representations && entry.mode != InstagramDash1440pMode_CellularLowStart) {
+    // Collapse to the single target (quality lock) for every enabled mode, including Lowest-Quality
+    // (locks the lowest rep so the reel stays low — a true data saver).
+    if (entry && entry.representations) {
         return entry.representations;
     }
     return origReps;
@@ -1182,9 +1175,9 @@ static NSArray * Hook_Playlist_RepresentationsForVideoTrack(id self, SEL _cmd) {
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, YES, YES);
-    // Collapse to the single target (quality lock) for every enabled mode EXCEPT Cellular-Low-Start,
-    // which keeps the full ladder so ABR can climb freely after its forced low start.
-    if (entry && entry.representations && entry.mode != InstagramDash1440pMode_CellularLowStart) {
+    // Collapse to the single target (quality lock) for every enabled mode, including Lowest-Quality
+    // (locks the lowest rep so the reel stays low — a true data saver).
+    if (entry && entry.representations) {
         return entry.representations;
     }
     return origReps;
@@ -1209,7 +1202,7 @@ static id Hook_Playlist_DefaultRepresentationForTrack(id self, SEL _cmd, NSInteg
         if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
             InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES, NO);
             // Force Chunk 0 to the target for every enabled mode: Max/CellSpoof lock the high rep from the
-            // first segment; Cellular-Low-Start forces the lowest rep (fast start, then free ABR).
+            // first segment; Lowest-Quality locks the lowest rep (data saver, stays low).
             if (entry && entry.targetRep) {
                 DashLog(@"[FNFDashPlaylist] defaultRepresentationForTrack:0 (Video) forced: %@", entry.targetRep);
                 return entry.targetRep;
@@ -1732,7 +1725,7 @@ void InstagramDash1440p_Init(void) {
         DashLog(@"Apple VideoToolbox VP9 Hardware/Hybrid Decoder Enabled");
         DashLog(@"==================================================================");
 
-        // Key bumped to _v2 (the mode value 2 changed meaning: old Disabled → new CellularLowStart),
+        // Key bumped to _v2 (the mode value 2 changed meaning: old Disabled → new Lowest-Quality),
         // so a pre-update saved mode is ignored and we start at the default (Max).
         if ([[NSUserDefaults standardUserDefaults] objectForKey:@"InstagramDash1440p_mode_v2"] != nil) {
             NSInteger savedMode = [[NSUserDefaults standardUserDefaults] integerForKey:@"InstagramDash1440p_mode_v2"];
