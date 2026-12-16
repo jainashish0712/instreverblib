@@ -19,12 +19,8 @@
 #import "InstagramReverb.h"
 #import "InstagramDash1440p.h"
 #import "InstagramWifiSpoofer.h"
-// High-res images live in the SEPARATE InstagramHighResImages.dylib. This HUD controls it only through the
-// shared NSUserDefaults key below (no linked symbols), so the main tweak builds/loads without that dylib.
-static NSString * const kHiResModeKey = @"InstagramHighResImages_mode";  // 0=Off, 1=Auto, 2=Manual (Fetch button)
-static NSString *HiResModeName(NSInteger m) {
-    switch (m) { case 1: return @"Img Auto"; case 2: return @"Img Manual"; default: return @"Img Off"; }
-}
+// High-res images live in the SEPARATE InstagramHighResImages.dylib; it auto-arms its own manual HD overlay
+// post-launch, so the HUD no longer has an images button or control key here.
 
 // Accent Color: Vibrant Neon Green #1DB954 for maximum visibility and contrast
 #define ACCENT_COLOR [UIColor colorWithRed:(29.0f/255.0f) green:(185.0f/255.0f) blue:(84.0f/255.0f) alpha:1.0f]
@@ -687,10 +683,10 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 @property (nonatomic, strong) UIButton *cleanCacheBtn;
 @property (nonatomic, strong) UIButton *badgesBtn;
 @property (nonatomic, strong) UIButton *storiesBtn;
-@property (nonatomic, strong) UIButton *imagesBtn;
 @property (nonatomic, copy) void (^closeHandler)(void);
 
 - (void)refreshValues;
+- (void)updateStoriesButtonTitle;
 
 @end
 
@@ -887,17 +883,6 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
         [_storiesBtn addTarget:self action:@selector(storiesTapped) forControlEvents:UIControlEventTouchUpInside];
         [_contentContainer addSubview:_storiesBtn];
 
-        _imagesBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        NSInteger im0 = [[NSUserDefaults standardUserDefaults] integerForKey:kHiResModeKey];
-        [_imagesBtn setTitle:HiResModeName(im0) forState:UIControlStateNormal];
-        [_imagesBtn setTitleColor:(im0 ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
-        _imagesBtn.titleLabel.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightMedium];
-        _imagesBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
-        _imagesBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.07f];
-        _imagesBtn.layer.cornerRadius = 4.5f;
-        [_imagesBtn addTarget:self action:@selector(imagesTapped) forControlEvents:UIControlEventTouchUpInside];
-        [_contentContainer addSubview:_imagesBtn];
-
         // Draggable Pan Gesture for HUD (without interfering with sliders or buttons)
         UIPanGestureRecognizer *hudPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         hudPan.delegate = self;
@@ -1011,17 +996,17 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
     _roomSlider.frame = CGRectMake(pad, y, w, sliderH);
     y += sliderH + 5.0f;
 
-    // 4. Action Buttons: Reset / Clean / Badges / Stories / Img (5-up, single line; titles autoshrink)
+    // 4. Action Buttons: Reset / Clean / Badges / Stories (4-up, single line; titles autoshrink)
     CGFloat actionBtnGap = 3.0f;
-    CGFloat qBtnW = (w - actionBtnGap * 4.0f) / 5.0f;
+    CGFloat qBtnW = (w - actionBtnGap * 3.0f) / 4.0f;
     _resetBtn.frame = CGRectMake(pad, y, qBtnW, 20.0f);
     _cleanCacheBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap), y, qBtnW, 20.0f);
     _badgesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 2.0f, y, qBtnW, 20.0f);
     _storiesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 3.0f, y, qBtnW, 20.0f);
-    _imagesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 4.0f, y, qBtnW, 20.0f);
 }
 
 - (void)refreshValues {
+    [self updateStoriesButtonTitle];   // refresh the Stories HD prog/forced counts whenever the HUD opens
     self.enableSwitch.on = InstagramReverb_IsEnabled();
 
     // Pitch (-4.0 to +4.0 in 0.2 intervals, default -0.4 st)
@@ -1184,19 +1169,19 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
     [feedback impactOccurred];
     BOOL on = ![[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_storiesMax"];
     [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"InstagramReverb_storiesMax"];
-    [self.storiesBtn setTitle:(on ? @"Stories HD" : @"Stories Std") forState:UIControlStateNormal];
-    [self.storiesBtn setTitleColor:(on ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
+    [self updateStoriesButtonTitle];
 }
 
-- (void)imagesTapped {
-    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    [feedback impactOccurred];
-    // Auto disabled — toggle Off(0) ↔ Manual(2). Manual: tap HD = view source res, long-press HD = save to Photos.
-    NSInteger m = ([[NSUserDefaults standardUserDefaults] integerForKey:kHiResModeKey] == 2) ? 0 : 2;
-    [[NSUserDefaults standardUserDefaults] setInteger:m forKey:kHiResModeKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-    [self.imagesBtn setTitle:HiResModeName(m) forState:UIControlStateNormal];
-    [self.imagesBtn setTitleColor:(m ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
+- (void)updateStoriesButtonTitle {
+    BOOL on = [[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_storiesMax"];
+    NSString *title = @"Stories Std";
+    if (on) {
+        long long prog = 0, forced = 0;
+        InstagramDash1440p_GetStoryCounts(&prog, &forced);   // same dylib — directly linked
+        title = [NSString stringWithFormat:@"HD %lld/%lld", prog, forced];   // gate-queries / HD-forced since launch
+    }
+    [self.storiesBtn setTitle:title forState:UIControlStateNormal];
+    [self.storiesBtn setTitleColor:(on ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
 }
 
 - (void)closeTapped {

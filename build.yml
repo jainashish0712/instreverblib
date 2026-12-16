@@ -1,0 +1,122 @@
+name: Build InstagramReverb Dylib
+
+on:
+  push:
+    branches: [ "**" ]
+    paths:
+      - '**.m'
+      - '**.mm'
+      - '**.h'
+      - '**.c'
+      - 'build.sh'
+      - 'Makefile'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS Runner Image'
+        required: false
+        default: 'macos-15'
+        type: choice
+        options:
+          - macos-15
+          - macos-14
+          - macos-latest
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compile dylib
+        id: build
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Compile high-res dylib (standalone — load separately from the main tweak)
+        continue-on-error: true   # must NEVER block the main dylib's release; highres is optional
+        run: |
+          chmod +x build-highres.sh
+          ./build-highres.sh
+
+      - name: Compile high-res dylib B (zoomable-overlay variant — load INSTEAD of the A dylib, not both)
+        continue-on-error: true   # optional; must never block the main dylib's release
+        run: |
+          chmod +x build-highresB.sh
+          ./build-highresB.sh
+
+      - name: Compile auto-fallback dylib (standalone — never-stuck Reels)
+        continue-on-error: true   # optional; must never block the main dylib's release
+        run: |
+          chmod +x build-autofallback.sh
+          ./build-autofallback.sh
+
+      - name: Publish Direct Raw Dylib (Rolling 'latest' Release - No Zip)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DYLIB: ${{ steps.build.outputs.dylib }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f latest HEAD
+          git push origin -f tag latest
+          gh release delete latest --yes || true
+          gh release create latest "$DYLIB" \
+            --title "Latest Development Build" \
+            --notes "Continuous build: \`$DYLIB\` (raw uncompressed binary for LiveContainer). High-res images is a SEPARATE optional dylib with two variants — load ONE, never both (they share some Objective-C classes): \`InstagramHighResImages.dylib\` (A: swaps Instagram's own in-app carousel view) or \`InstagramHighResImagesB.dylib\` (B: shows the source-res photo in its OWN full-screen pinch-to-zoom overlay). The HD overlay auto-arms itself post-launch — no toggle needed. Auto-fallback (never-stuck Reels) is ANOTHER separate optional dylib: \`Instagram1440pAutoFallback.dylib\` — load it to auto-drop Max→1080p when a Reel stalls; remove it to disable."
+          if [ -f InstagramHighResImages.dylib ]; then
+            gh release upload latest InstagramHighResImages.dylib --clobber
+          else
+            echo "::warning::InstagramHighResImages.dylib was not built; main dylib released alone (Instagram still boots)."
+          fi
+          if [ -f InstagramHighResImagesB.dylib ]; then
+            gh release upload latest InstagramHighResImagesB.dylib --clobber
+          else
+            echo "::warning::InstagramHighResImagesB.dylib was not built; skipping (main + A unaffected)."
+          fi
+          if [ -f Instagram1440pAutoFallback.dylib ]; then
+            gh release upload latest Instagram1440pAutoFallback.dylib --clobber
+          else
+            echo "::warning::Instagram1440pAutoFallback.dylib was not built; skipping (main + high-res unaffected)."
+          fi
+
+      - name: Upload Dylib Artifact (Fallback)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.dylib }}
+          path: ${{ steps.build.outputs.dylib }}
+
+      - name: Upload High-Res Dylib Artifact (Fallback)
+        uses: actions/upload-artifact@v4
+        with:
+          name: InstagramHighResImages.dylib
+          path: InstagramHighResImages.dylib
+          if-no-files-found: ignore
+
+      - name: Upload High-Res Dylib B Artifact (Fallback)
+        uses: actions/upload-artifact@v4
+        with:
+          name: InstagramHighResImagesB.dylib
+          path: InstagramHighResImagesB.dylib
+          if-no-files-found: ignore
+
+      - name: Upload Auto-Fallback Dylib Artifact (Fallback)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Instagram1440pAutoFallback.dylib
+          path: Instagram1440pAutoFallback.dylib
+          if-no-files-found: ignore

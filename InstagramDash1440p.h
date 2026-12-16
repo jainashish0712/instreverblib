@@ -42,6 +42,10 @@ NSString *InstagramDash1440p_GetLogFilePath(void);
 // [PROF] TEMPORARY — live CPU-profiling summary for the HUD; remove with the instrumentation.
 NSString *InstagramDash1440p_GetProfSummary(void);
 
+// [STORY] live progressive-HD counts for the HUD Stories button (no file pull): prog = HD-gate queries,
+// forced = times HD was forced. Lets the user confirm Stories HD is actually firing.
+void InstagramDash1440p_GetStoryCounts(long long *prog, long long *forced);
+
 // Notification posted when active stream quality or representation ID changes
 extern NSString * const kInstagramDash1440pStateDidChangeNotification;
 

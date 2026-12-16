@@ -115,6 +115,14 @@ NSString *InstagramDash1440p_GetProfSummary(void) {
     return ProfSummaryString();
 }
 
+// [STORY] Live counts for the HUD Stories button (no file pull). prog = progressive-HD gate queries,
+// forced = times an HD tier was actually forced. prog==0 → stories don't hit this path; prog>0 & forced==0
+// → fires but the server only sent SD (can't improve); forced>0 → Stories HD is working.
+void InstagramDash1440p_GetStoryCounts(long long *prog, long long *forced) {
+    if (prog)   *prog   = g_storyProg.load();
+    if (forced) *forced = g_storyHDForced.load();
+}
+
 // ============================================================================
 // Public Control & Telemetry Interfaces
 // ============================================================================

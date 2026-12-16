@@ -320,6 +320,39 @@ static void HiResLogLine(NSString *line) {
     });
 }
 
+#define kHiResMinDim 3000.0   // deliver (show + save) ONLY when a candidate's width OR height exceeds this
+
+// Defined with the save machinery further below; needed by the delivery helpers.
+static void SaveImageDataToPhotos(NSData *data, NSString *pk, double w, double h);
+
+// RED badge on the HD button, showing the MAX resolution available, used ONLY when no true source-res
+// (>3000px) exists. Auto-restores to "HD" after a few seconds. Success is silent — this is the only indicator.
+// A monotonic token makes the latest badge win. Main-thread only.
+static int g_badgeSeq = 0;
+static void HiResRedBadge(NSString *res) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_fetchBtn) return;
+        int seq = ++g_badgeSeq;
+        [g_fetchBtn setTitle:res forState:UIControlStateNormal];
+        g_fetchBtn.titleLabel.font = [UIFont boldSystemFontOfSize:(res.length > 5 ? 8.5 : 11.0)];
+        g_fetchBtn.backgroundColor = [UIColor colorWithRed:0.85 green:0.0 blue:0.0 alpha:0.9];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (seq != g_badgeSeq || !g_fetchBtn) return;   // a newer badge replaced us
+            [g_fetchBtn setTitle:@"HD" forState:UIControlStateNormal];
+            g_fetchBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
+            g_fetchBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.6];
+        });
+    });
+}
+
+// NSURL for an IGImageURL object (-url), or nil if the selector/type is wrong.
+static NSURL *IGImageURLNSURL(id imageURL) {
+    static SEL urlSel; if (!urlSel) urlSel = sel_registerName("url");
+    if (![imageURL respondsToSelector:urlSel]) return nil;
+    NSURL *u = ((NSURL *(*)(id, SEL))objc_msgSend)(imageURL, urlSel);
+    return [u isKindOfClass:[NSURL class]] ? u : nil;
+}
+
 // Build a source-res specifier from an IGImageURL (RE-confirmed: +[IGRoundedImageView _makeImageSpecifierWithURL:]
 // takes an IGImageURL, subtype 3, module @"") and hand it to the largest on-screen photo view via
 // -setImageSpecifier:. Drives Instagram's own async loader; a fresh specifier (new object) defeats the equality
@@ -370,12 +403,52 @@ static NSDictionary *WebLargestCandidate(NSDictionary *mediaItem, double *outW, 
     return best;
 }
 
-// Web fallback: GET www.instagram.com/api/v1/media/<pk>/info/ (web client-id + shared cookie jar). If it returns
-// a candidate WIDER than what's already shown, build an IGImageURL from IG's own candidate JSON (via
-// +[IGImageURL valueWithJSONDictionary:error:] — no enum guessing) and apply it. Fail-safe no-op on any
-// nil / HTTP-error / logged-out / not-bigger result; one request per tap.
-static void PerformWebFallback(NSString *pk, double localW) {
-    if (!pk.length) return;
+// Download the chosen source-res URL and save it to Photos (after an add-only auth check). De-dupes per media
+// pk so repeated HD taps on the same post don't pile up copies in the library. The CDN URL is signed, so no
+// authenticated web session is needed for the download itself.
+static void HiResDownloadAndSave(NSURL *nurl, NSString *pk, double w, double h) {
+    if (![nurl isKindOfClass:[NSURL class]]) return;
+    static NSMutableSet *savedPks; static pthread_mutex_t smtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&smtx);
+    if (!savedPks) savedPks = [NSMutableSet set];
+    BOOL dup = pk.length && [savedPks containsObject:pk];
+    if (pk.length) [savedPks addObject:pk];
+    pthread_mutex_unlock(&smtx);
+    if (dup) return;                                   // already saved this post this session
+    void (^dl)(void) = ^{
+        NSURLSessionDataTask *t = [[NSURLSession sharedSession] dataTaskWithURL:nurl
+            completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            if (d.length) SaveImageDataToPhotos(d, pk, w, h);
+            else HiResLogLine([NSString stringWithFormat:@"HD dl-fail pk=%@ %.0fx%.0f err=%@", pk ?: @"?", w, h, e.localizedDescription ?: @"-"]);
+        }];
+        [t resume];
+    };
+    if (@available(iOS 14.0, *)) {
+        [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus s) {
+            if (s == PHAuthorizationStatusAuthorized || s == PHAuthorizationStatusLimited) dl();
+        }];
+    } else {
+        [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus s) { if (s == PHAuthorizationStatusAuthorized) dl(); }];
+    }
+}
+
+// The agenda gate: if max(w,h) > 3000 → SHOW it in-app AND SAVE it; otherwise RED-BADGE the max res available,
+// so you can cross-check against the web. Success is silent (no status); only the sub-3000 case shows anything.
+static void HiResDeliverOrBadge(id igImageURL, NSURL *nurl, double w, double h, NSString *pk) {
+    if (MAX(w, h) > kHiResMinDim) {
+        if (igImageURL) ApplyImageURL(igImageURL);
+        HiResDownloadAndSave(nurl, pk, w, h);
+        HiResLogLine([NSString stringWithFormat:@"HD deliver %.0fx%.0f pk=%@", w, h, pk ?: @"?"]);
+    } else {
+        HiResRedBadge(w > 0 ? [NSString stringWithFormat:@"%.0fx%.0f", w, h] : @"—");
+        HiResLogLine([NSString stringWithFormat:@"HD below-3000 max=%.0fx%.0f pk=%@", w, h, pk ?: @"?"]);
+    }
+}
+
+// Ask the authenticated web API for the authoritative largest candidate, then deliver-or-badge whichever source
+// (local object vs web candidate) has the larger max dimension. Fail-safe: on any web error, decides on local.
+static void PerformWebBest(NSString *pk, id localURL, double localW, double localH) {
+    if (!pk.length) { HiResDeliverOrBadge(localURL, IGImageURLNSURL(localURL), localW, localH, pk); return; }
     NSString *urlStr = [NSString stringWithFormat:@"https://www.instagram.com/api/v1/media/%@/info/", pk];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
     [req setValue:kWebAppID forHTTPHeaderField:@"X-IG-App-ID"];
@@ -391,30 +464,34 @@ static void PerformWebFallback(NSString *pk, double localW) {
             NSDictionary *item0 = ([items isKindOfClass:[NSArray class]] && items.count) ? items[0] : nil;
             cand = WebLargestCandidate(item0, &webW, &webH);
         }
-        HiResLogLine([NSString stringWithFormat:@"web pk=%@ cand=%.0fx%.0f status=%ld (local=%.0f)", pk, webW, webH, code, localW]);
-        if (cand && webW > localW + 1.0) {   // only upgrade if the web original actually beats the local best
+        HiResLogLine([NSString stringWithFormat:@"HD web pk=%@ web=%.0fx%.0f status=%ld local=%.0fx%.0f", pk, webW, webH, code, localW, localH]);
+        if (cand && MAX(webW, webH) > MAX(localW, localH)) {   // web beats local → deliver/badge the web candidate
             Class igurl = objc_getClass("IGImageURL");
             SEL vSel = sel_registerName("valueWithJSONDictionary:error:");
-            if (igurl && [igurl respondsToSelector:vSel]) {
-                id webURL = ((id (*)(id, SEL, id, void *))objc_msgSend)(igurl, vSel, cand, NULL);
-                if (webURL) ApplyImageURL(webURL);
-            }
+            id webIG = (igurl && [igurl respondsToSelector:vSel]) ? ((id (*)(id, SEL, id, void *))objc_msgSend)(igurl, vSel, cand, NULL) : nil;
+            NSString *us = [cand[@"url"] isKindOfClass:[NSString class]] ? cand[@"url"] : nil;
+            NSURL *wurl = us.length ? [NSURL URLWithString:us] : nil;
+            HiResDeliverOrBadge(webIG, wurl, webW, webH, pk);
+        } else {
+            HiResDeliverOrBadge(localURL, IGImageURLNSURL(localURL), localW, localH, pk);
         }
     }];
     [task resume];
 }
 
-// On-demand HD tap: local→web fallback chain. Step 1 applies the largest IGImageURL the app already holds
-// (instant). Step 2 fires the web API and silently upgrades further if it returns something bigger.
+// HD tap: deliver the >3000px original (show + save) or red-badge the max available. Fast path when the app
+// already holds the source-res locally (no network/auth); otherwise the authenticated web API decides.
 static void PerformHiResFetch(void) {
-    id localURL = nil; NSString *pk = nil; double localW = 0.0;
+    id localURL = nil; NSString *pk = nil;
     pthread_mutex_lock(&g_lastURLMtx);
-    localURL = g_lastHiResImageURL; pk = g_lastPk; localW = g_lastLocalW;
+    localURL = g_lastHiResImageURL; pk = g_lastPk;
     pthread_mutex_unlock(&g_lastURLMtx);
-
-    if (localURL) ApplyImageURL(localURL);          // Step 1: local best (already the max the app holds)
-    HiResLogLine([NSString stringWithFormat:@"HD tap: local=%.0f pk=%@", localW, pk ?: @"?"]);
-    PerformWebFallback(pk, localW);                 // Step 2: web fallback (async, applies only if bigger)
+    double localW = IGImageURLWidth(localURL), localH = IGImageURLHeight(localURL);
+    if (MAX(localW, localH) > kHiResMinDim) {        // app already holds source-res → deliver now, no web/auth
+        HiResDeliverOrBadge(localURL, IGImageURLNSURL(localURL), localW, localH, pk);
+        return;
+    }
+    PerformWebBest(pk, localURL, localW, localH);
 }
 
 // ---------------------------------------------------------------------------
@@ -474,24 +551,42 @@ static void FetchAndSaveAll(NSString *pk) {
     [task resume];
 }
 
+// Save the already-held source-res original straight from the CDN (signed URL — no authenticated web session
+// needed), so Save works whenever the app locally holds the full-res image. Falls back to the web API when the
+// local best is only a display-res (~1080) variant or has no usable URL.
+static void SaveLocalOrWeb(NSString *pk) {
+    id localURL = nil; double lw = 0.0;
+    pthread_mutex_lock(&g_lastURLMtx); localURL = g_lastHiResImageURL; lw = g_lastLocalW; pthread_mutex_unlock(&g_lastURLMtx);
+    static SEL urlSel; if (!urlSel) urlSel = sel_registerName("url");
+    NSURL *nurl = (localURL && [localURL respondsToSelector:urlSel]) ? ((NSURL *(*)(id, SEL))objc_msgSend)(localURL, urlSel) : nil;
+    if (lw >= 2000.0 && [nurl isKindOfClass:[NSURL class]]) {   // local already holds source-res → skip web/auth
+        double w = lw;
+        NSURLSessionDataTask *dl = [[NSURLSession sharedSession] dataTaskWithURL:nurl
+            completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            if (d.length) SaveImageDataToPhotos(d, pk, w, 0.0);
+            else { HiResLogLine([NSString stringWithFormat:@"save local dl-fail pk=%@ -> web", pk ?: @"?"]); FetchAndSaveAll(pk); }
+        }];
+        [dl resume];
+    } else {
+        FetchAndSaveAll(pk);   // local is only display-res (or no URL) → web API for the bigger original
+    }
+}
+
 static void SaveSourcePhotosToLibrary(NSString *pk) {
     if (!pk.length) return;
-    // iOS SIGABRTs an app the instant it touches the Photos add/authorization API without a usage-description
-    // key in the HOST Info.plist. Instagram ships one, but guard anyway so a missing key degrades to a log line
-    // instead of crashing — the save is user-initiated (long-press), so bailing here costs nothing else.
-    if (![[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"] &&
-        ![[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"]) {
-        HiResLogLine([NSString stringWithFormat:@"save skipped: host plist has no NSPhotoLibraryAddUsageDescription pk=%@", pk ?: @"?"]);
-        return;
-    }
+    // LiveContainer (the host process) holds the Photos add-only permission, so the authorization call below is
+    // safe. We deliberately DON'T pre-check [NSBundle mainBundle] for the usage key: under LiveContainer mainBundle
+    // can resolve to the guest (Instagram) bundle and false-negative, skipping a save the host could perform.
+    // requestAuthorizationForAccessLevel: is the authoritative gate — it returns a denied status rather than
+    // crashing, and only SIGABRTs if the key is truly absent from the host (it isn't — LiveContainer ships it).
     if (@available(iOS 14.0, *)) {
         [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus status) {
-            if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) FetchAndSaveAll(pk);
+            if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) SaveLocalOrWeb(pk);
             else HiResLogLine([NSString stringWithFormat:@"save denied status=%ld pk=%@", (long)status, pk]);
         }];
     } else {
         [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus status) {
-            if (status == PHAuthorizationStatusAuthorized) FetchAndSaveAll(pk);
+            if (status == PHAuthorizationStatusAuthorized) SaveLocalOrWeb(pk);
             else HiResLogLine([NSString stringWithFormat:@"save denied(legacy) status=%ld pk=%@", (long)status, pk]);
         }];
     }
@@ -509,15 +604,23 @@ static void SaveSourcePhotosToLibrary(NSString *pk) {
         UINotificationFeedbackGenerator *fb = [[UINotificationFeedbackGenerator alloc] init];
         [fb notificationOccurred:UINotificationFeedbackTypeSuccess];
     }
-    [g_fetchBtn setTitle:@"⤓" forState:UIControlStateNormal];   // brief ack; restored below
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [g_fetchBtn setTitle:@"HD" forState:UIControlStateNormal];
-    });
-    HiResLogLine([NSString stringWithFormat:@"long-press save pk=%@", pk ?: @"?"]);
+    HiResLogLine([NSString stringWithFormat:@"long-press save pk=%@", pk ?: @"?"]);   // haptic above is the ack
     SaveSourcePhotosToLibrary(pk);
 }
 @end
 static HiResButtonHandler *g_btnHandler = nil;
+
+// Active foreground UIWindowScene (iOS 13+). A UIWindow with no scene never displays on a scene-based app like
+// Instagram — that's why the HD button stayed invisible on iOS 18 despite hidden=NO. Mirrors the main tweak.
+static UIWindowScene *HiResActiveWindowScene(void) API_AVAILABLE(ios(13.0)) {
+    UIWindowScene *fallback = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        fallback = (UIWindowScene *)s;
+        if (s.activationState == UISceneActivationStateForegroundActive) return (UIWindowScene *)s;
+    }
+    return fallback;
+}
 
 // Create (once) / show / hide the floating Fetch button on the main thread; visible only in Manual mode.
 static void UpdateFetchButton(void) {
@@ -552,6 +655,10 @@ static void UpdateFetchButton(void) {
         UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:g_btnHandler action:@selector(onLongPress:)];
         lp.minimumPressDuration = 0.5;
         [g_fetchBtn addGestureRecognizer:lp];
+    }
+    if (@available(iOS 13.0, *)) {                        // attach to a live scene or the window never appears
+        UIWindowScene *scene = HiResActiveWindowScene();
+        if (scene) g_fetchWindow.windowScene = scene;
     }
     g_fetchWindow.hidden = NO;
 }
@@ -602,29 +709,49 @@ static void InstagramHighResImagesInit(void) {
     // BOOT SAFETY (hard guarantee): never install the IGPhoto / IGImageURL hooks at launch — not even when
     // Manual was left enabled last session. Those hooks are the only code here that runs against Instagram's
     // own objects, and they fire during the first feed render (i.e. at boot). So we FORCE every launch to start
-    // in Off and install the hooks ONLY after the user actively toggles Manual in this session (tracked by
-    // g_activated). A launch therefore can never crash from a hook, whatever the saved state.
-    // Trade-off: the feature arms per session — flip Manual on once after each app start.
+    // in Off and install the hooks ONLY from the UIApplicationDidBecomeActive handler below (post-launch, well
+    // past the pre-main watchdog window), never during dyld init. A launch therefore can never crash from a
+    // hook, whatever the saved state. The manual HD overlay auto-arms there each session — no toggle needed
+    // (the HUD "Img" button was removed; the overlay is the whole images UI now).
     int m = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
     if (m == 2) {   // persisted Manual would otherwise auto-arm at boot — reset so this launch starts clean (Off).
         [[NSUserDefaults standardUserDefaults] setInteger:0 forKey:kHighResDefaultsKey];
     }
     g_hiResMode = 0;
 
+    // queue:nil (NOT mainQueue): a main-queue observer here deadlocks at boot. Meta's pre-main init posts this
+    // notification from the IGUserDefaults background queue and waits on the main queue, which is itself wedged in
+    // pre-main init -> 0x8BADF00D watchdog. The posting-thread block does nothing but dispatch_async to main, which
+    // never blocks the poster, so the cycle can't form. (Crash log 2026-12-15: EXC_CRASH/SIGKILL, 0% app CPU.)
     [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
                                                       object:nil queue:nil
                                                   usingBlock:^(__unused NSNotification *n) {
-      dispatch_async(dispatch_get_main_queue(), ^{
-				int mm = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
-        g_hiResMode = (mm == 2) ? 2 : 0;
-        if (g_hiResMode == 2) { g_activated = YES; ApplyHighResImageSwizzles(); }   // arm only on a live in-session toggle
-        UpdateFetchButton();
-				});
+        dispatch_async(dispatch_get_main_queue(), ^{
+            int mm = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
+            g_hiResMode = (mm == 2) ? 2 : 0;
+            if (g_hiResMode == 2) { g_activated = YES; ApplyHighResImageSwizzles(); }   // arm only on a live in-session toggle
+            UpdateFetchButton();
+        });
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification * _Nonnull note) {
-        if (g_activated) ApplyHighResImageSwizzles();   // re-assert ONLY if armed this session; never from saved state
-        UpdateFetchButton();
+        // Auto-arm Manual once, ~0.8s after the app is first interactive. This is well past the pre-main
+        // watchdog window the boot guarantee protects; the Manual hooks are cheap record-only passthroughs
+        // (no auto-upgrade). The overlay is the only images UI now, so it must arm itself every launch.
+        static BOOL s_armed = NO;
+        if (!s_armed) {
+            s_armed = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [[NSUserDefaults standardUserDefaults] setInteger:2 forKey:kHighResDefaultsKey];   // keep the defaults observer consistent
+                g_hiResMode = 2;
+                g_activated = YES;
+                ApplyHighResImageSwizzles();   // idempotent (Swizzle skips if already ours)
+                UpdateFetchButton();
+            });
+        } else {
+            if (g_activated) ApplyHighResImageSwizzles();   // re-assert on later foregrounds
+            UpdateFetchButton();
+        }
     }];
 }
