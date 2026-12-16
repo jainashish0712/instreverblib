@@ -52,6 +52,12 @@ jobs:
           chmod +x build-highres.sh
           ./build-highres.sh
 
+      - name: Compile high-res dylib B (zoomable-overlay variant — load INSTEAD of the A dylib, not both)
+        continue-on-error: true   # optional; must never block the main dylib's release
+        run: |
+          chmod +x build-highresB.sh
+          ./build-highresB.sh
+
       - name: Compile auto-fallback dylib (standalone — never-stuck Reels)
         continue-on-error: true   # optional; must never block the main dylib's release
         run: |
@@ -68,16 +74,19 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag -f latest HEAD
           git push origin -f tag latest
-          cp "$DYLIB" InstagramReverb.dylib
           gh release delete latest --yes || true
           gh release create latest "$DYLIB" \
             --title "Latest Development Build" \
-            --notes "Continuous build: \`$DYLIB\` (raw uncompressed binary for LiveContainer). Stable-named copy: \`InstagramReverb.dylib\`. High-res images is a SEPARATE optional dylib: \`InstagramHighResImages.dylib\` — load it alongside the main tweak to enable; remove it to fully disable. Auto-fallback (never-stuck Reels) is ANOTHER separate optional dylib: \`Instagram1440pAutoFallback.dylib\` — load it to auto-drop Max→1080p when a Reel stalls; remove it to disable. Boots Off by default; arm high-res via the HUD 'Img' button → Manual each session."
-          gh release upload latest InstagramReverb.dylib --clobber
+            --notes "Continuous build: \`$DYLIB\` (raw uncompressed binary for LiveContainer). High-res images is a SEPARATE optional dylib with two variants — load ONE, never both (they share some Objective-C classes): \`InstagramHighResImages.dylib\` (A: swaps Instagram's own in-app carousel view) or \`InstagramHighResImagesB.dylib\` (B: shows the source-res photo in its OWN full-screen pinch-to-zoom overlay). The HD overlay auto-arms itself post-launch — no toggle needed. Auto-fallback (never-stuck Reels) is ANOTHER separate optional dylib: \`Instagram1440pAutoFallback.dylib\` — load it to auto-drop Max→1080p when a Reel stalls; remove it to disable."
           if [ -f InstagramHighResImages.dylib ]; then
             gh release upload latest InstagramHighResImages.dylib --clobber
           else
             echo "::warning::InstagramHighResImages.dylib was not built; main dylib released alone (Instagram still boots)."
+          fi
+          if [ -f InstagramHighResImagesB.dylib ]; then
+            gh release upload latest InstagramHighResImagesB.dylib --clobber
+          else
+            echo "::warning::InstagramHighResImagesB.dylib was not built; skipping (main + A unaffected)."
           fi
           if [ -f Instagram1440pAutoFallback.dylib ]; then
             gh release upload latest Instagram1440pAutoFallback.dylib --clobber
@@ -96,6 +105,13 @@ jobs:
         with:
           name: InstagramHighResImages.dylib
           path: InstagramHighResImages.dylib
+          if-no-files-found: ignore
+
+      - name: Upload High-Res Dylib B Artifact (Fallback)
+        uses: actions/upload-artifact@v4
+        with:
+          name: InstagramHighResImagesB.dylib
+          path: InstagramHighResImagesB.dylib
           if-no-files-found: ignore
 
       - name: Upload Auto-Fallback Dylib Artifact (Fallback)
