@@ -612,12 +612,14 @@ static void InstagramHighResImagesInit(void) {
     g_hiResMode = 0;
 
     [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
-                                                      object:nil queue:[NSOperationQueue mainQueue]
+                                                      object:nil queue:nil
                                                   usingBlock:^(__unused NSNotification *n) {
-        int mm = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
+      dispatch_async(dispatch_get_main_queue(), ^{
+				int mm = (int)[[NSUserDefaults standardUserDefaults] integerForKey:kHighResDefaultsKey];
         g_hiResMode = (mm == 2) ? 2 : 0;
         if (g_hiResMode == 2) { g_activated = YES; ApplyHighResImageSwizzles(); }   // arm only on a live in-session toggle
         UpdateFetchButton();
+				});
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil queue:[NSOperationQueue mainQueue]
