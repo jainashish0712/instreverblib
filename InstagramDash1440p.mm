@@ -27,7 +27,10 @@
 
 NSString * const kInstagramDash1440pStateDidChangeNotification = @"kInstagramDash1440pStateDidChangeNotification";
 
-static InstagramDash1440pMode g_dashMode = InstagramDash1440pMode_MaxResolution;
+// Boots NEUTRAL (Disabled = stock Instagram). The network policy now lives in the auto-fallback dylib, which
+// sets the real mode (Max on Wi-Fi/5G, Cellular-ABR on LTE) right after launch. Without the fallback loaded the
+// main enforces nothing on its own.
+static InstagramDash1440pMode g_dashMode = InstagramDash1440pMode_Disabled;
 // Cached REAL (un-spoofed) network type. true = cellular. Refreshed at launch and on every foreground.
 // Still read for the Wi-Fi spoofer and the DASH log; mode selection no longer branches on it.
 static std::atomic<bool> g_isCellular{false};
@@ -140,6 +143,7 @@ static BOOL ShouldSpoofWifi(void) {
     switch (InstagramDash1440p_GetMode()) {
         case InstagramDash1440pMode_MaxResolution:      return YES;                   // no limits: cellular looks like Wi-Fi
         case InstagramDash1440pMode_CellularSpoof1080p: return YES;                   // its whole purpose
+        case InstagramDash1440pMode_CellularABR1080:    return YES;                   // keep 1440p OFFERED on LTE; the engine caps the ladder to <=1080
         case InstagramDash1440pMode_CellularLowStart:   return NO;                    // forces lowest rep anyway; no spoof
         case InstagramDash1440pMode_Disabled:
         default:                                        return NO;
@@ -147,7 +151,7 @@ static BOOL ShouldSpoofWifi(void) {
 }
 
 void InstagramDash1440p_SetMode(InstagramDash1440pMode mode) {
-    if (mode < 0 || mode > InstagramDash1440pMode_Disabled) {
+    if (mode < 0 || mode > InstagramDash1440pMode_CellularABR1080) {
         mode = InstagramDash1440pMode_MaxResolution;
     }
     pthread_mutex_lock(&g_stateMutex);
@@ -192,6 +196,8 @@ NSString *InstagramDash1440p_GetModeName(InstagramDash1440pMode mode) {
             return @"Cellular Spoofed to Wi-Fi (1080p for All)";
         case InstagramDash1440pMode_CellularLowStart:
             return @"Lowest Quality (Data Saver, All Networks)";
+        case InstagramDash1440pMode_CellularABR1080:
+            return @"Cellular ABR (≤1080, Adaptive)";
         case InstagramDash1440pMode_Disabled:
         default:
             return @"Disabled (Instagram Default)";
@@ -206,6 +212,8 @@ BOOL InstagramDash1440p_IsEnabled(void) {
         // Max: no limits, force 1440p/1080p on Wi-Fi AND cellular alike.
         case InstagramDash1440pMode_MaxResolution:      return YES;
         case InstagramDash1440pMode_CellularSpoof1080p: return YES;
+        // Cellular ABR: enabled so the representationsForTrack hooks engage and cap the ladder to <=1080.
+        case InstagramDash1440pMode_CellularABR1080:    return YES;
         // Lowest-Quality lock (data saver): force the lowest rep on ALL networks (true opposite of Max).
         case InstagramDash1440pMode_CellularLowStart:   return YES;
         case InstagramDash1440pMode_Disabled:
@@ -483,6 +491,41 @@ static BOOL IsRepresentation1080p(CGFloat width, CGFloat height, NSString *repId
     if ([qLower containsString:@"1080"] || [qLower containsString:@"fdash-1080"]) return YES;
     if ([dLower containsString:@"1080"] || [dLower containsString:@"fdash-1080"]) return YES;
     return NO;
+}
+
+// --- Cellular-ABR (≤1080) helpers -------------------------------------------
+// Longest side of a representation OR a selection wrapper (0 if unknown).
+static CGFloat RepMaxDim(id obj) {
+    CGSize s = GetRepresentationPixelDimensions(ExtractRepresentationFromObject(obj));
+    return MAX(s.width, s.height);
+}
+
+// Video reps whose longest side is <= 1080, in original ladder order (audio removed) — the capped ABR ladder.
+// If none qualify (reel only offers >1080), returns the single lowest-resolution rep so callers never get [].
+static NSArray *RepsAtMost1080(NSArray *reps) {
+    if (![reps isKindOfClass:[NSArray class]] || reps.count == 0) return reps;
+    NSMutableArray *out = [NSMutableArray array];
+    id lowest = nil; uint64_t lowestPixels = UINT64_MAX;
+    for (id r in reps) {
+        if (IsAudioRepresentation(r)) continue;
+        CGSize s = GetRepresentationPixelDimensions(r);
+        uint64_t px = (uint64_t)(s.width * s.height);
+        if (px > 0 && px < lowestPixels) { lowestPixels = px; lowest = r; }
+        if (MAX(s.width, s.height) <= 1080.0f) [out addObject:r];
+    }
+    if (out.count == 0 && lowest) [out addObject:lowest];
+    return out;
+}
+
+// Largest rep within the capped ladder — used to clamp an Instagram ABR overshoot back down to <=1080.
+static id SelectBestAtMost1080(NSArray *reps) {
+    id best = nil; uint64_t bestPixels = 0;
+    for (id r in RepsAtMost1080(reps)) {
+        CGSize s = GetRepresentationPixelDimensions(r);
+        uint64_t px = (uint64_t)(s.width * s.height);
+        if (px >= bestPixels) { bestPixels = px; best = r; }
+    }
+    return best;
 }
 
 // ============================================================================
@@ -775,6 +818,12 @@ static id SelectTargetRepresentation_impl(NSArray *representations, BOOL isPrefe
         // Mode 3: LOCK the LOWEST rep (data saver) — stays low on every network, the opposite of Max.
         chosen = repLowest ?: representations.firstObject;
         DashLog(@"[Quality Selector] Mode 3 (Lowest Quality): Chosen=%@", chosen);
+    } else if (mode == InstagramDash1440pMode_CellularABR1080) {
+        // Cellular LTE: seed chunk 0 at the LOWEST rep (quality floor) so playback starts instantly and never
+        // stalls on a weak cell; the <=1080 ladder (PlaylistCacheFor) lets Instagram's ABR climb up to 1080 as
+        // bandwidth allows.
+        chosen = repLowest ?: rep1080p ?: repHighestUnder1440 ?: representations.firstObject;
+        DashLog(@"[Quality Selector] Cellular ABR (floor-start, <=1080): Chosen=%@", chosen);
     } else {
         chosen = representations.firstObject;
     }
@@ -862,7 +911,12 @@ static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *orig
     entry = [[InstagramDashPlaylistCacheEntry alloc] init];
     entry.mode = mode;
     entry.targetRep = chosen;
-    entry.representations = @[ chosen ];
+    if (mode == InstagramDash1440pMode_CellularABR1080) {
+        NSArray *capped = RepsAtMost1080(origReps);   // multi-rep <=1080 ladder → Instagram ABR adapts within it
+        entry.representations = (capped.count > 0) ? capped : @[ chosen ];
+    } else {
+        entry.representations = @[ chosen ];           // quality lock (single rep)
+    }
     entry.sourceReps = origReps;
     objc_setAssociatedObject(owner, &kDashTargetRepKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
@@ -1042,6 +1096,17 @@ static id HandleQualitySelection(id self, SEL _cmd, IMP origImp, const char *cla
         if (ivar) {
             reps = (NSArray *)object_getIvar(self, ivar);
         }
+    }
+
+    // Cellular ABR (<=1080): the ladder is already capped by the representationsForTrack hooks, so Instagram's
+    // own pick (chosen) is an adaptive <=1080 choice — keep it; only clamp an overshoot back down. Never force a
+    // single rep here (that would collapse ABR to a static 1080).
+    if (InstagramDash1440p_GetMode() == InstagramDash1440pMode_CellularABR1080) {
+        if (chosen && RepMaxDim(chosen) <= 1081.0f) { CacheRepresentationMetadata(chosen); return chosen; }
+        id capped = (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) ? SelectBestAtMost1080(reps) : nil;
+        if (capped) return WrapOrUpdateSelectionMetadata(chosen, capped);
+        if (chosen) CacheRepresentationMetadata(chosen);
+        return chosen;
     }
 
     if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
@@ -1733,15 +1798,11 @@ void InstagramDash1440p_Init(void) {
         DashLog(@"Apple VideoToolbox VP9 Hardware/Hybrid Decoder Enabled");
         DashLog(@"==================================================================");
 
-        // Key bumped to _v2 (the mode value 2 changed meaning: old Disabled → new Lowest-Quality),
-        // so a pre-update saved mode is ignored and we start at the default (Max).
-        if ([[NSUserDefaults standardUserDefaults] objectForKey:@"InstagramDash1440p_mode_v2"] != nil) {
-            NSInteger savedMode = [[NSUserDefaults standardUserDefaults] integerForKey:@"InstagramDash1440p_mode_v2"];
-            if (savedMode >= 0 && savedMode <= InstagramDash1440pMode_Disabled) {
-                g_dashMode = (InstagramDash1440pMode)savedMode;
-            }
-        }
-        InstagramDash1440p_RefreshNetwork();   // sets cellular cache + syncs spoofer per mode
+        // Boot NEUTRAL: g_dashMode stays Disabled (stock Instagram). A persisted mode is intentionally NOT
+        // restored — the auto-fallback dylib sets the real mode from the network right after launch, and without
+        // the fallback the main must not force 1440p on its own.
+        g_dashMode = InstagramDash1440pMode_Disabled;
+        InstagramDash1440p_RefreshNetwork();   // sets cellular cache + syncs spoofer per mode (Disabled → spoofer off until fallback acts)
 
         HookVTDecompressionSessionCreateOnce();
         ApplyAllDash1440pSwizzles();

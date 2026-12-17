@@ -334,13 +334,13 @@ static void HiResRedBadge(NSString *res) {
         if (!g_fetchBtn) return;
         int seq = ++g_badgeSeq;
         [g_fetchBtn setTitle:res forState:UIControlStateNormal];
-        g_fetchBtn.titleLabel.font = [UIFont boldSystemFontOfSize:(res.length > 5 ? 8.5 : 11.0)];
+        g_fetchBtn.titleLabel.font = [UIFont boldSystemFontOfSize:(res.length > 5 ? 4.5 : 6.0)];
         g_fetchBtn.backgroundColor = [UIColor colorWithRed:0.85 green:0.0 blue:0.0 alpha:0.9];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (seq != g_badgeSeq || !g_fetchBtn) return;   // a newer badge replaced us
             [g_fetchBtn setTitle:@"HD" forState:UIControlStateNormal];
-            g_fetchBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
-            g_fetchBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.6];
+            g_fetchBtn.titleLabel.font = [UIFont boldSystemFontOfSize:8.0];
+            g_fetchBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.92];   // clearly visible over the feed (was 0.6, barely visible)
         });
     });
 }
@@ -445,12 +445,22 @@ static void HiResDeliverOrBadge(id igImageURL, NSURL *nurl, double w, double h, 
     }
 }
 
-// Ask the authenticated web API for the authoritative largest candidate, then deliver-or-badge whichever source
-// (local object vs web candidate) has the larger max dimension. Fail-safe: on any web error, decides on local.
+// Last path component of a CDN url string (the image's stable filename, shared across its size variants) —
+// mirrors fulres.user.js extractFilename(); used to match the on-screen slide to its carousel_media entry.
+static NSString *HiResURLFilename(NSString *urlStr) {
+    if (![urlStr isKindOfClass:[NSString class]] || !urlStr.length) return nil;
+    return [[NSURL URLWithString:urlStr] lastPathComponent];
+}
+
+// Ask the authenticated web API for the authoritative largest candidate of the ON-SCREEN slide, then
+// deliver-or-badge whichever source (local object vs web candidate) has the larger max dimension. For a
+// carousel, descends into carousel_media[] and matches the visible image by filename (fulres.user.js); for
+// a single post the item itself is the only slide. Fail-safe: on any web error/no-match, decides on local.
 static void PerformWebBest(NSString *pk, id localURL, double localW, double localH) {
     if (!pk.length) { HiResDeliverOrBadge(localURL, IGImageURLNSURL(localURL), localW, localH, pk); return; }
     NSString *urlStr = [NSString stringWithFormat:@"https://www.instagram.com/api/v1/media/%@/info/", pk];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+    req.HTTPShouldHandleCookies = YES;   // attach the app's instagram.com session automatically (= credentials:include); value never read
     [req setValue:kWebAppID forHTTPHeaderField:@"X-IG-App-ID"];
     [req setValue:HiRes_CSRFTokenFromJar() forHTTPHeaderField:@"X-CSRFToken"];
     [req setValue:@"https://www.instagram.com/" forHTTPHeaderField:@"Referer"];
@@ -462,7 +472,22 @@ static void PerformWebBest(NSString *pk, id localURL, double localW, double loca
             NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
             NSArray *items = [root isKindOfClass:[NSDictionary class]] ? root[@"items"] : nil;
             NSDictionary *item0 = ([items isKindOfClass:[NSArray class]] && items.count) ? items[0] : nil;
-            cand = WebLargestCandidate(item0, &webW, &webH);
+            // Carousel: each photo lives in carousel_media[]; single post: the item is the only slide.
+            NSArray *carousel = [item0[@"carousel_media"] isKindOfClass:[NSArray class]] ? item0[@"carousel_media"] : nil;
+            NSArray *slides = carousel.count ? carousel : (item0 ? @[item0] : @[]);
+            NSDictionary *chosen = slides.count ? slides[0] : nil;   // default to the first slide
+            NSString *localFile = [IGImageURLNSURL(localURL) lastPathComponent];
+            if (localFile.length && slides.count > 1) {              // match the on-screen slide by filename
+                for (NSDictionary *s in slides) {
+                    if (![s isKindOfClass:[NSDictionary class]]) continue;
+                    NSDictionary *iv2 = [s[@"image_versions2"] isKindOfClass:[NSDictionary class]] ? s[@"image_versions2"] : nil;
+                    NSArray *cs = [iv2[@"candidates"] isKindOfClass:[NSArray class]] ? iv2[@"candidates"] : nil;
+                    BOOL hit = NO;
+                    for (NSDictionary *c in cs) { if ([HiResURLFilename([c isKindOfClass:[NSDictionary class]] ? c[@"url"] : nil) isEqualToString:localFile]) { hit = YES; break; } }
+                    if (hit) { chosen = s; break; }
+                }
+            }
+            cand = WebLargestCandidate(chosen, &webW, &webH);
         }
         HiResLogLine([NSString stringWithFormat:@"HD web pk=%@ web=%.0fx%.0f status=%ld local=%.0fx%.0f", pk, webW, webH, code, localW, localH]);
         if (cand && MAX(webW, webH) > MAX(localW, localH)) {   // web beats local → deliver/badge the web candidate
@@ -627,17 +652,18 @@ static void UpdateFetchButton(void) {
     if (g_hiResMode != 2) { g_fetchWindow.hidden = YES; return; }
     if (!g_fetchWindow) {
         CGRect scr = UIScreen.mainScreen.bounds;
-        CGFloat size = 52.0;
+        CGFloat size = 26.0;   // half of 52 (user: smaller button)
         g_fetchWindow = [[UIWindow alloc] initWithFrame:CGRectMake(14.0, scr.size.height - size - 120.0, size, size)];
         g_fetchWindow.windowLevel = UIWindowLevelNormal + 1001.0;
         g_fetchWindow.backgroundColor = [UIColor clearColor];
         g_fetchWindow.rootViewController = [[UIViewController alloc] init];
-        g_fetchBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        g_fetchWindow.rootViewController.view.backgroundColor = [UIColor clearColor];   // no white square behind the round button
+        g_fetchBtn = [UIButton buttonWithType:UIButtonTypeCustom];   // Custom, not System: no auto highlight-dim flash when a scroll touch crosses the button
         g_fetchBtn.frame = CGRectMake(0.0, 0.0, size, size);
         [g_fetchBtn setTitle:@"HD" forState:UIControlStateNormal];
         [g_fetchBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        g_fetchBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
-        g_fetchBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.6];
+        g_fetchBtn.titleLabel.font = [UIFont boldSystemFontOfSize:8.0];
+        g_fetchBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.92];   // clearly visible over the feed (was 0.6, barely visible)
         g_fetchBtn.layer.cornerRadius = size / 2.0;
         g_fetchBtn.layer.borderWidth = 1.5;
         g_fetchBtn.layer.borderColor = [UIColor colorWithRed:0.0 green:0.9 blue:1.0 alpha:0.9].CGColor;

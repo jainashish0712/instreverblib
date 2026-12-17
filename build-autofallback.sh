@@ -8,7 +8,7 @@ set -e
 echo "Building Instagram1440pAutoFallback.dylib (standalone) for arm64 iOS..."
 
 SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo "")
-FRAMEWORKS="-framework Foundation -framework UIKit"
+FRAMEWORKS="-framework Foundation -framework UIKit -framework CoreTelephony"
 
 if [ -n "$SDK_PATH" ]; then
     xcrun -sdk iphoneos clang -dynamiclib -arch arm64 -arch arm64e \
