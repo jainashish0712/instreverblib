@@ -351,16 +351,18 @@ static NSURL *IGImageURLNSURL(id imageURL) {
     return [u isKindOfClass:[NSURL class]] ? u : nil;
 }
 
-// Build a source-res specifier from an IGImageURL (RE-confirmed: +[IGRoundedImageView _makeImageSpecifierWithURL:]
-// takes an IGImageURL, subtype 3, module @"") and hand it to the largest on-screen photo view via
-// -setImageSpecifier:. Drives Instagram's own async loader; a fresh specifier (new object) defeats the equality
-// short-circuit so it actually reloads. Safe no-op if the class/selector/view is missing.
-static void ApplyImageURL(id imageURL) {
-    if (!imageURL) return;
+// Build a source-res specifier from an NSURL (+[IGRoundedImageView _makeImageSpecifierWithURL:] forwards to
+// +[IGImageSpecifier untrackedRemoteImageWithURL:module:imageFetchPriority:] ->
+// +[IGImageURL untrackedImageURLFromURL:], which bridges its argument to Foundation.URL / NSURL) and hand
+// it to the largest on-screen photo view via -setImageSpecifier:. Drives Instagram's own async loader; a fresh
+// specifier (new object) defeats the equality short-circuit so it actually reloads. Safe no-op if the
+// class/selector/view is missing.
+static void ApplyImageURL(NSURL *nurl) {
+    if (![nurl isKindOfClass:[NSURL class]]) return;
     Class rounded = objc_getClass("IGRoundedImageView");
     SEL makeSel = sel_registerName("_makeImageSpecifierWithURL:");
     if (!rounded || ![rounded respondsToSelector:makeSel]) return;
-    id spec = ((id (*)(id, SEL, id))objc_msgSend)(rounded, makeSel, imageURL);
+    id spec = ((id (*)(id, SEL, id))objc_msgSend)(rounded, makeSel, nurl);
     if (!spec) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *key = nil;
@@ -431,10 +433,10 @@ static void HiResDownloadAndSave(NSURL *nurl, NSString *pk, double w, double h) 
 }
 
 // Deliver the best available candidate (show in-app + save to Photos); red-badge only if nothing was found.
-static void HiResDeliverOrBadge(id igImageURL, NSURL *nurl, double w, double h, NSString *pk) {
-    if (igImageURL || nurl) {
-        if (igImageURL) ApplyImageURL(igImageURL);
-        if (nurl) HiResDownloadAndSave(nurl, pk, w, h);
+static void HiResDeliverOrBadge(NSURL *nurl, double w, double h, NSString *pk) {
+    if ([nurl isKindOfClass:[NSURL class]]) {
+        ApplyImageURL(nurl);
+        HiResDownloadAndSave(nurl, pk, w, h);
         HiResLogLine([NSString stringWithFormat:@"HD deliver %.0fx%.0f pk=%@", w, h, pk ?: @"?"]);
     } else {
         HiResRedBadge(@"—");
@@ -454,7 +456,7 @@ static NSString *HiResURLFilename(NSString *urlStr) {
 // carousel, descends into carousel_media[] and matches the visible image by filename (fulres.user.js); for
 // a single post the item itself is the only slide. Fail-safe: on any web error/no-match, decides on local.
 static void PerformWebBest(NSString *pk, id localURL, double localW, double localH) {
-    if (!pk.length) { HiResDeliverOrBadge(localURL, IGImageURLNSURL(localURL), localW, localH, pk); return; }
+    if (!pk.length) { HiResDeliverOrBadge(IGImageURLNSURL(localURL), localW, localH, pk); return; }
     NSString *urlStr = [NSString stringWithFormat:@"https://www.instagram.com/api/v1/media/%@/info/", pk];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
     req.HTTPShouldHandleCookies = YES;   // attach the app's instagram.com session automatically (= credentials:include); value never read
@@ -486,16 +488,13 @@ static void PerformWebBest(NSString *pk, id localURL, double localW, double loca
             }
             cand = WebLargestCandidate(chosen, &webW, &webH);
         }
+        NSString *us = [cand[@"url"] isKindOfClass:[NSString class]] ? cand[@"url"] : nil;
+        NSURL *wurl = us.length ? [NSURL URLWithString:us] : nil;
         HiResLogLine([NSString stringWithFormat:@"HD web pk=%@ web=%.0fx%.0f status=%ld local=%.0fx%.0f", pk, webW, webH, code, localW, localH]);
-        if (cand && MAX(webW, webH) > MAX(localW, localH)) {   // web beats local → deliver/badge the web candidate
-            Class igurl = objc_getClass("IGImageURL");
-            SEL vSel = sel_registerName("valueWithJSONDictionary:error:");
-            id webIG = (igurl && [igurl respondsToSelector:vSel]) ? ((id (*)(id, SEL, id, void *))objc_msgSend)(igurl, vSel, cand, NULL) : nil;
-            NSString *us = [cand[@"url"] isKindOfClass:[NSString class]] ? cand[@"url"] : nil;
-            NSURL *wurl = us.length ? [NSURL URLWithString:us] : nil;
-            HiResDeliverOrBadge(webIG, wurl, webW, webH, pk);
+        if (wurl && MAX(webW, webH) > MAX(localW, localH)) {   // web beats local → deliver/badge the web candidate
+            HiResDeliverOrBadge(wurl, webW, webH, pk);
         } else {
-            HiResDeliverOrBadge(localURL, IGImageURLNSURL(localURL), localW, localH, pk);
+            HiResDeliverOrBadge(IGImageURLNSURL(localURL), localW, localH, pk);
         }
     }];
     [task resume];
