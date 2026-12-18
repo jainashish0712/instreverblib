@@ -1798,11 +1798,13 @@ void InstagramDash1440p_Init(void) {
         DashLog(@"Apple VideoToolbox VP9 Hardware/Hybrid Decoder Enabled");
         DashLog(@"==================================================================");
 
-        // Boot NEUTRAL: g_dashMode stays Disabled (stock Instagram). A persisted mode is intentionally NOT
-        // restored — the auto-fallback dylib sets the real mode from the network right after launch, and without
-        // the fallback the main must not force 1440p on its own.
-        g_dashMode = InstagramDash1440pMode_Disabled;
-        InstagramDash1440p_RefreshNetwork();   // sets cellular cache + syncs spoofer per mode (Disabled → spoofer off until fallback acts)
+        // Boot NETWORK-AWARE: on a Wi-Fi cold start, enforce Max (1440p) immediately so the very first reel is
+        // 1440p without waiting for the fallback dylib. On cellular, boot neutral (Disabled); the auto-fallback
+        // dylib sets the real cellular mode (5G→Max, LTE→ABR≤1080) right after launch. A persisted mode is
+        // intentionally NOT restored. (IsCellularData is already the un-spoofed detector used by RefreshNetwork.)
+        g_dashMode = InstagramWifiSpoofer_IsCellularData() ? InstagramDash1440pMode_Disabled
+                                                           : InstagramDash1440pMode_MaxResolution;
+        InstagramDash1440p_RefreshNetwork();   // stores cellular cache + syncs spoofer per the mode just set
 
         HookVTDecompressionSessionCreateOnce();
         ApplyAllDash1440pSwizzles();

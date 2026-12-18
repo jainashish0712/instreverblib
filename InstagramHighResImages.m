@@ -320,11 +320,13 @@ static void HiResLogLine(NSString *line) {
     });
 }
 
+#define kHiResMinDim 3000.0   // deliver (show + save) ONLY when a candidate's width OR height exceeds this
+
 // Defined with the save machinery further below; needed by the delivery helpers.
 static void SaveImageDataToPhotos(NSData *data, NSString *pk, double w, double h);
 
-// RED badge on the HD button, used only when no image candidate is available. Auto-restores to "HD" after a
-// few seconds. Success is silent — this is the only indicator.
+// RED badge on the HD button, showing the MAX resolution available, used ONLY when no true source-res
+// (>3000px) exists. Auto-restores to "HD" after a few seconds. Success is silent — this is the only indicator.
 // A monotonic token makes the latest badge win. Main-thread only.
 static int g_badgeSeq = 0;
 static void HiResRedBadge(NSString *res) {
@@ -351,18 +353,16 @@ static NSURL *IGImageURLNSURL(id imageURL) {
     return [u isKindOfClass:[NSURL class]] ? u : nil;
 }
 
-// Build a source-res specifier from an NSURL (+[IGRoundedImageView _makeImageSpecifierWithURL:] forwards to
-// +[IGImageSpecifier untrackedRemoteImageWithURL:module:imageFetchPriority:] ->
-// +[IGImageURL untrackedImageURLFromURL:], which bridges its argument to Foundation.URL / NSURL) and hand
-// it to the largest on-screen photo view via -setImageSpecifier:. Drives Instagram's own async loader; a fresh
-// specifier (new object) defeats the equality short-circuit so it actually reloads. Safe no-op if the
-// class/selector/view is missing.
-static void ApplyImageURL(NSURL *nurl) {
-    if (![nurl isKindOfClass:[NSURL class]]) return;
+// Build a source-res specifier from an IGImageURL (RE-confirmed: +[IGRoundedImageView _makeImageSpecifierWithURL:]
+// takes an IGImageURL, subtype 3, module @"") and hand it to the largest on-screen photo view via
+// -setImageSpecifier:. Drives Instagram's own async loader; a fresh specifier (new object) defeats the equality
+// short-circuit so it actually reloads. Safe no-op if the class/selector/view is missing.
+static void ApplyImageURL(id imageURL) {
+    if (!imageURL) return;
     Class rounded = objc_getClass("IGRoundedImageView");
     SEL makeSel = sel_registerName("_makeImageSpecifierWithURL:");
     if (!rounded || ![rounded respondsToSelector:makeSel]) return;
-    id spec = ((id (*)(id, SEL, id))objc_msgSend)(rounded, makeSel, nurl);
+    id spec = ((id (*)(id, SEL, id))objc_msgSend)(rounded, makeSel, imageURL);
     if (!spec) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *key = nil;
@@ -432,15 +432,16 @@ static void HiResDownloadAndSave(NSURL *nurl, NSString *pk, double w, double h) 
     }
 }
 
-// Deliver the best available candidate (show in-app + save to Photos); red-badge only if nothing was found.
-static void HiResDeliverOrBadge(NSURL *nurl, double w, double h, NSString *pk) {
-    if ([nurl isKindOfClass:[NSURL class]]) {
-        ApplyImageURL(nurl);
+// The agenda gate: if max(w,h) > 3000 → SHOW it in-app AND SAVE it; otherwise RED-BADGE the max res available,
+// so you can cross-check against the web. Success is silent (no status); only the sub-3000 case shows anything.
+static void HiResDeliverOrBadge(id igImageURL, NSURL *nurl, double w, double h, NSString *pk) {
+    if (MAX(w, h) > kHiResMinDim) {
+        if (igImageURL) ApplyImageURL(igImageURL);
         HiResDownloadAndSave(nurl, pk, w, h);
         HiResLogLine([NSString stringWithFormat:@"HD deliver %.0fx%.0f pk=%@", w, h, pk ?: @"?"]);
     } else {
-        HiResRedBadge(@"—");
-        HiResLogLine([NSString stringWithFormat:@"HD unavailable pk=%@", pk ?: @"?"]);
+        HiResRedBadge(w > 0 ? [NSString stringWithFormat:@"%.0fx%.0f", w, h] : @"—");
+        HiResLogLine([NSString stringWithFormat:@"HD below-3000 max=%.0fx%.0f pk=%@", w, h, pk ?: @"?"]);
     }
 }
 
@@ -456,7 +457,7 @@ static NSString *HiResURLFilename(NSString *urlStr) {
 // carousel, descends into carousel_media[] and matches the visible image by filename (fulres.user.js); for
 // a single post the item itself is the only slide. Fail-safe: on any web error/no-match, decides on local.
 static void PerformWebBest(NSString *pk, id localURL, double localW, double localH) {
-    if (!pk.length) { HiResDeliverOrBadge(IGImageURLNSURL(localURL), localW, localH, pk); return; }
+    if (!pk.length) { HiResDeliverOrBadge(localURL, IGImageURLNSURL(localURL), localW, localH, pk); return; }
     NSString *urlStr = [NSString stringWithFormat:@"https://www.instagram.com/api/v1/media/%@/info/", pk];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
     req.HTTPShouldHandleCookies = YES;   // attach the app's instagram.com session automatically (= credentials:include); value never read
@@ -488,26 +489,33 @@ static void PerformWebBest(NSString *pk, id localURL, double localW, double loca
             }
             cand = WebLargestCandidate(chosen, &webW, &webH);
         }
-        NSString *us = [cand[@"url"] isKindOfClass:[NSString class]] ? cand[@"url"] : nil;
-        NSURL *wurl = us.length ? [NSURL URLWithString:us] : nil;
         HiResLogLine([NSString stringWithFormat:@"HD web pk=%@ web=%.0fx%.0f status=%ld local=%.0fx%.0f", pk, webW, webH, code, localW, localH]);
-        if (wurl && MAX(webW, webH) > MAX(localW, localH)) {   // web beats local → deliver/badge the web candidate
-            HiResDeliverOrBadge(wurl, webW, webH, pk);
+        if (cand && MAX(webW, webH) > MAX(localW, localH)) {   // web beats local → deliver/badge the web candidate
+            Class igurl = objc_getClass("IGImageURL");
+            SEL vSel = sel_registerName("valueWithJSONDictionary:error:");
+            id webIG = (igurl && [igurl respondsToSelector:vSel]) ? ((id (*)(id, SEL, id, void *))objc_msgSend)(igurl, vSel, cand, NULL) : nil;
+            NSString *us = [cand[@"url"] isKindOfClass:[NSString class]] ? cand[@"url"] : nil;
+            NSURL *wurl = us.length ? [NSURL URLWithString:us] : nil;
+            HiResDeliverOrBadge(webIG, wurl, webW, webH, pk);
         } else {
-            HiResDeliverOrBadge(IGImageURLNSURL(localURL), localW, localH, pk);
+            HiResDeliverOrBadge(localURL, IGImageURLNSURL(localURL), localW, localH, pk);
         }
     }];
     [task resume];
 }
 
-// HD tap: check the authenticated web API for the largest candidate and deliver whichever (web or local)
-// is larger (show + save). Falls back to local directly when pk is unavailable or the web request fails.
+// HD tap: deliver the >3000px original (show + save) or red-badge the max available. Fast path when the app
+// already holds the source-res locally (no network/auth); otherwise the authenticated web API decides.
 static void PerformHiResFetch(void) {
     id localURL = nil; NSString *pk = nil;
     pthread_mutex_lock(&g_lastURLMtx);
     localURL = g_lastHiResImageURL; pk = g_lastPk;
     pthread_mutex_unlock(&g_lastURLMtx);
     double localW = IGImageURLWidth(localURL), localH = IGImageURLHeight(localURL);
+    if (MAX(localW, localH) > kHiResMinDim) {        // app already holds source-res → deliver now, no web/auth
+        HiResDeliverOrBadge(localURL, IGImageURLNSURL(localURL), localW, localH, pk);
+        return;
+    }
     PerformWebBest(pk, localURL, localW, localH);
 }
 

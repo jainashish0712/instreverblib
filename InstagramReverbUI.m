@@ -683,10 +683,12 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 @property (nonatomic, strong) UIButton *cleanCacheBtn;
 @property (nonatomic, strong) UIButton *badgesBtn;
 @property (nonatomic, strong) UIButton *storiesBtn;
+@property (nonatomic, strong) UIButton *modeBtn;   // manual 1440p video-mode cycle (pill is now a transient flash)
 @property (nonatomic, copy) void (^closeHandler)(void);
 
 - (void)refreshValues;
 - (void)updateStoriesButtonTitle;
+- (void)updateModeButtonTitle;
 
 @end
 
@@ -883,6 +885,18 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
         [_storiesBtn addTarget:self action:@selector(storiesTapped) forControlEvents:UIControlEventTouchUpInside];
         [_contentContainer addSubview:_storiesBtn];
 
+        // Manual 1440p video-mode cycle. The floating quality pill is now a 2s flash on 1440p only, so this
+        // button is the manual control to cycle Max → Cell1080 → CellLow → Off (the auto-fallback dylib may
+        // still re-set the mode from the network on the next foreground/stall).
+        _modeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        _modeBtn.titleLabel.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightMedium];
+        _modeBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+        _modeBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.07f];
+        _modeBtn.layer.cornerRadius = 4.5f;
+        [_modeBtn addTarget:self action:@selector(modeTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self updateModeButtonTitle];
+        [_contentContainer addSubview:_modeBtn];
+
         // Draggable Pan Gesture for HUD (without interfering with sliders or buttons)
         UIPanGestureRecognizer *hudPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         hudPan.delegate = self;
@@ -996,17 +1010,19 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
     _roomSlider.frame = CGRectMake(pad, y, w, sliderH);
     y += sliderH + 5.0f;
 
-    // 4. Action Buttons: Reset / Clean / Badges / Stories (4-up, single line; titles autoshrink)
+    // 4. Action Buttons: Mode / Reset / Clean / Badges / Stories (5-up, single line; titles autoshrink)
     CGFloat actionBtnGap = 3.0f;
-    CGFloat qBtnW = (w - actionBtnGap * 3.0f) / 4.0f;
-    _resetBtn.frame = CGRectMake(pad, y, qBtnW, 20.0f);
-    _cleanCacheBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap), y, qBtnW, 20.0f);
-    _badgesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 2.0f, y, qBtnW, 20.0f);
-    _storiesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 3.0f, y, qBtnW, 20.0f);
+    CGFloat qBtnW = (w - actionBtnGap * 4.0f) / 5.0f;
+    _modeBtn.frame = CGRectMake(pad, y, qBtnW, 20.0f);
+    _resetBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap), y, qBtnW, 20.0f);
+    _cleanCacheBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 2.0f, y, qBtnW, 20.0f);
+    _badgesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 3.0f, y, qBtnW, 20.0f);
+    _storiesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 4.0f, y, qBtnW, 20.0f);
 }
 
 - (void)refreshValues {
     [self updateStoriesButtonTitle];   // refresh the Stories HD prog/forced counts whenever the HUD opens
+    [self updateModeButtonTitle];      // the auto-fallback may have changed the video mode since last open
     self.enableSwitch.on = InstagramReverb_IsEnabled();
 
     // Pitch (-4.0 to +4.0 in 0.2 intervals, default -0.4 st)
@@ -1184,6 +1200,29 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
     [self.storiesBtn setTitleColor:(on ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
 }
 
+- (void)modeTapped {
+    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback impactOccurred];
+    InstagramDash1440p_CycleMode();   // Max → Cell1080 → CellLow → Off (posts state-change; pill flashes only if 1440p goes live)
+    [self updateModeButtonTitle];
+}
+
+- (void)updateModeButtonTitle {
+    InstagramDash1440pMode mode = InstagramDash1440p_GetMode();
+    NSString *title = @"Vid Off";
+    switch (mode) {
+        case InstagramDash1440pMode_MaxResolution:      title = @"Vid MAX";  break;
+        case InstagramDash1440pMode_CellularSpoof1080p: title = @"Vid 1080"; break;
+        case InstagramDash1440pMode_CellularLowStart:   title = @"Vid LOW";  break;
+        case InstagramDash1440pMode_CellularABR1080:    title = @"Vid ABR";  break;   // fallback-set; shown if active
+        case InstagramDash1440pMode_Disabled:
+        default:                                        title = @"Vid Off";  break;
+    }
+    BOOL on = (mode != InstagramDash1440pMode_Disabled);
+    [self.modeBtn setTitle:title forState:UIControlStateNormal];
+    [self.modeBtn setTitleColor:(on ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f]) forState:UIControlStateNormal];
+}
+
 - (void)closeTapped {
     if (self.closeHandler) {
         self.closeHandler();
@@ -1202,6 +1241,7 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 @property (nonatomic, strong) UIVisualEffectView *blurView;
 @property (nonatomic, strong) UIView *statusDot;
 @property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, assign) BOOL wasHiResCell;   // rising-edge latch: flash only when a cellular hi-res reel first goes live
 - (void)updateAppearance;
 @end
 
@@ -1329,6 +1369,26 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
     f.size.height = 20.0f;
     self.frame = f;
     self.titleLabel.frame = CGRectMake(17.0f, 0.0f, targetWidth - 23.0f, 20.0f);
+
+    // Transient confirmation badge: ONLY on real cellular data (phone network, any mode), flash 2s when the
+    // on-screen reel is 1080p or better — the resolution Instagram's own cellular ABR usually won't give, so
+    // this marks the actual win. Hidden on Wi-Fi, for sub-1080p reels, before any reel loads, and at cold
+    // start. Rising-edge latched (no re-flash while it stays a cellular hi-res reel). Gated by "Badges Off".
+    BOOL realReel = ![repId isEqualToString:@"ready"];                 // "ready" is the pre-playback placeholder
+    BOOL showNow = realReel && (quality.integerValue >= 1080) && InstagramWifiSpoofer_IsCellularData();
+    if (showNow && !self.wasHiResCell) [self flash1440];
+    self.wasHiResCell = showNow;
+}
+
+- (void)flash1440 {
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_badgesHidden"]) return;   // badges master-off
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hide1440) object:nil];
+    self.hidden = NO;
+    [self performSelector:@selector(hide1440) withObject:nil afterDelay:2.0];
+}
+
+- (void)hide1440 {
+    self.hidden = YES;
 }
 
 @end
@@ -1825,24 +1885,24 @@ static NSString *FormatDataRate(double bytesPerSec) {
 
         // Apply the saved "badges hidden" preference (and stop perf polling when hidden → battery).
         BOOL badgesHidden = [[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_badgesHidden"];
+        // The 1440p quality pill is now a transient 2s flash driven by actual-1440p playback (see the pill's
+        // updateAppearance/flash1440). It is hidden at cold start and all other times — never persistent.
+        self.dashPill.hidden = YES;
         static BOOL sColdStart = YES;
         if (sColdStart && badgesHidden) {
-            // Cold start with badges off: flash them for 10s so the user can confirm the tweak is live,
-            // then hide. Only on cold start — warm foregrounds keep them hidden. Doesn't change the pref.
-            self.dashPill.hidden = NO;
+            // Cold start with badges off: flash the perf badge for 10s so the user can confirm the tweak is
+            // live, then hide. Only on cold start — warm foregrounds keep it hidden. Doesn't change the pref.
             self.perfPill.hidden = NO;
             [self.perfPill startPolling];
             [self.perfPill refreshMetrics];
             __weak typeof(self) weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if ([[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_badgesHidden"]) {
-                    weakSelf.dashPill.hidden = YES;
                     weakSelf.perfPill.hidden = YES;
                     [weakSelf.perfPill stopPolling];
                 }
             });
         } else {
-            self.dashPill.hidden = badgesHidden;
             self.perfPill.hidden = badgesHidden;
             if (badgesHidden) [self.perfPill stopPolling];
         }
@@ -1870,16 +1930,18 @@ static NSString *FormatDataRate(double bytesPerSec) {
 }
 
 - (BOOL)toggleBadges {
-    BOOL hidden = !self.dashPill.hidden;   // target state: if shown now, hide
-    self.dashPill.hidden = hidden;
+    // Master switch, driven by the stored pref (the 1440p pill self-manages its 2s flash, gated by this pref;
+    // this toggle governs the persistent perf badge and silences the pill when off).
+    BOOL hidden = ![[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_badgesHidden"];
+    [[NSUserDefaults standardUserDefaults] setBool:hidden forKey:@"InstagramReverb_badgesHidden"];
     self.perfPill.hidden = hidden;
     if (hidden) {
-        [self.perfPill stopPolling];       // also stops the 2s CPU/GPU/net sampling → saves battery
+        self.dashPill.hidden = YES;         // cancel any in-flight 1440p flash immediately
+        [self.perfPill stopPolling];        // also stops the 2s CPU/GPU/net sampling → saves battery
     } else {
         [self.perfPill startPolling];
         [self.perfPill refreshMetrics];
     }
-    [[NSUserDefaults standardUserDefaults] setBool:hidden forKey:@"InstagramReverb_badgesHidden"];
     return hidden;
 }
 
