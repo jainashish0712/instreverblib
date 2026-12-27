@@ -392,10 +392,8 @@ static void DSPDestroyInstance(ReverbDSP *dsp) {
 // Sync params + process one buffer, timing the DSP work for the [PROF] HUD readout.
 static inline void DSPProcess(ReverbDSP *dsp, UInt32 frames, AudioBufferList *ioData) {
     uint64_t t0 = mach_absolute_time();
-    if (atomic_load_explicit(&g_revStartTick, memory_order_relaxed) == 0) {
-        uint64_t expected = 0;
-        atomic_compare_exchange_strong(&g_revStartTick, &expected, t0);  // [PROF] first buffer = origin
-    }
+    uint64_t expected = 0;
+    atomic_compare_exchange_strong(&g_revStartTick, &expected, t0);  // [PROF] first buffer = origin
     DSPSyncParams(dsp);
     ProcessAudioBufferList(dsp, frames, ioData);
     atomic_fetch_add(&g_revTicks, mach_absolute_time() - t0);  // [PROF]
@@ -851,8 +849,14 @@ static void MyMTTapFinalize(MTAudioProcessingTapRef tap) {
     DSPDestroyInstance(dsp);
 }
 
-static void ApplyAudioMixToPlayerItem(AVPlayerItem *item, NSArray<AVAssetTrack *> *tracks) {
-    if (!item || item.audioMix || tracks.count == 0) return;
+static void AttachAudioMixToPlayerItem(AVPlayerItem *item) {
+    if (!item || item.audioMix) return;
+
+    AVAsset *asset = item.asset;
+    if (!asset) return;
+
+    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+    if (tracks.count == 0) return;
 
     MTAudioProcessingTapCallbacks callbacks;
     memset(&callbacks, 0, sizeof(callbacks));
@@ -876,31 +880,6 @@ static void ApplyAudioMixToPlayerItem(AVPlayerItem *item, NSArray<AVAssetTrack *
         CFRelease(tap);
         // IGLog("[AVPlayerItem] Successfully attached MTAudioProcessingTap audioMix to %p", item);
     }
-}
-
-static void AttachAudioMixToPlayerItem(AVPlayerItem *item) {
-    if (!item || item.audioMix) return;
-
-    AVAsset *asset = item.asset;
-    if (!asset) return;
-
-    if ([asset statusOfValueForKey:@"tracks" error:nil] == AVKeyValueStatusLoaded) {
-        ApplyAudioMixToPlayerItem(item, [asset tracksWithMediaType:AVMediaTypeAudio]);
-        return;
-    }
-
-    __weak AVPlayerItem *weakItem = item;
-    [asset loadValuesAsynchronouslyForKeys:@[@"tracks"] completionHandler:^{
-        if ([asset statusOfValueForKey:@"tracks" error:nil] != AVKeyValueStatusLoaded) return;
-        NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-        if (tracks.count == 0) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong AVPlayerItem *strongItem = weakItem;
-            if (strongItem) {
-                ApplyAudioMixToPlayerItem(strongItem, tracks);
-            }
-        });
-    }];
 }
 
 static id (*orig_AVPlayerItem_initWithAsset)(id, SEL, AVAsset *, NSArray *) = NULL;

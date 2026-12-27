@@ -7,9 +7,6 @@
 #import <QuartzCore/QuartzCore.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <AVFoundation/AVFoundation.h>
-#import <CoreFoundation/CoreFoundation.h>
-#import <objc/runtime.h>
-#import <pthread.h>
 #import <mach/mach.h>
 #import <mach/task.h>
 #import <sys/types.h>
@@ -53,19 +50,38 @@ static UIButton *CreateTinyStepButton(NSString *title) {
 }
 
 // ============================================================================
-// Passthrough Overlay Container View (Embedded in Host Window, No 2nd UIWindow)
+// Passthrough Overlay Window (Always Floats Above Reels, Stories & Modals)
 // ============================================================================
-@interface InstagramReverbOverlayContainerView : UIView
+@interface InstagramReverbOverlayWindow : UIWindow
 @end
 
-@implementation InstagramReverbOverlayContainerView
+@implementation InstagramReverbOverlayWindow
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hitView = [super hitTest:point withEvent:event];
-    if (!hitView || hitView == self) {
+    if (!hitView || hitView == self || hitView == self.rootViewController.view) {
         return nil; // Pass touches through to Instagram
     }
     return hitView;
+}
+
+@end
+
+@interface InstagramReverbOverlayViewController : UIViewController
+@end
+
+@implementation InstagramReverbOverlayViewController
+
+- (BOOL)shouldAutorotate {
+    return YES;
+}
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskAll;
+}
+
+- (BOOL)prefersStatusBarHidden {
+    return NO;
 }
 
 @end
@@ -702,7 +718,7 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 
         // Header: Scaled compact title + centered close + toggle
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.text = @"Reverb";
+        _titleLabel.text = @"Reverb & Pitch";
         _titleLabel.font = [UIFont boldSystemFontOfSize:10.5f];
         _titleLabel.textColor = [UIColor whiteColor];
         _titleLabel.adjustsFontSizeToFitWidth = YES;
@@ -1717,7 +1733,7 @@ static NSString *FormatDataRate(double bytesPerSec) {
 @interface InstagramReverbHUDManager ()
 @property (nonatomic, strong) InstagramPerfHUDPill *perfPill;
 @property (nonatomic, strong) InstagramDash1440pPill *dashPill;
-@property (nonatomic, strong) InstagramReverbOverlayContainerView *overlayContainer;
+@property (nonatomic, strong) InstagramReverbOverlayWindow *overlayWindow;
 @property (nonatomic, strong) InstagramReverbFloatingButton *floatingButton;
 @property (nonatomic, strong) InstagramReverbVolumeBar *volumeBar;
 @property (nonatomic, strong) InstagramReverbHUDView *hudView;
@@ -1760,80 +1776,36 @@ static NSString *FormatDataRate(double bytesPerSec) {
     return nil;
 }
 
-- (UIWindow *)findHostKeyWindowInScene:(UIWindowScene *)scene {
-    NSArray<UIWindow *> *windows = nil;
-    if (@available(iOS 13.0, *)) {
-        if (scene) windows = scene.windows;
-    }
-    if (!windows) {
-        windows = [UIApplication sharedApplication].windows;
-    }
-    UIWindow *fallback = nil;
-    for (UIWindow *w in windows) {
-        if (w.hidden || w.alpha <= 0.01f) continue;
-        if (w.windowLevel != UIWindowLevelNormal) continue;
-        if (w.bounds.size.width < 200.0f || w.bounds.size.height < 200.0f) continue;
-        NSString *cls = NSStringFromClass([w class]);
-        if ([cls containsString:@"Keyboard"] || [cls containsString:@"TextEffects"] || [cls containsString:@"StatusBar"]) {
-            continue;
-        }
-        if (w.isKeyWindow) return w;
-        if (!fallback) fallback = w;
-    }
-    return fallback;
-}
-
 - (void)startOverlay {
-    if ([NSThread isMainThread]) {
-        [self ensureOverlayOnMain];
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self ensureOverlayOnMain];
-        });
-    }
-}
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindowScene *scene = [self findActiveWindowScene];
+        CGRect screenBounds = [UIScreen mainScreen].bounds;
 
-- (void)ensureOverlayOnMain {
-    UIWindowScene *scene = [self findActiveWindowScene];
-    CGRect screenBounds = [UIScreen mainScreen].bounds;
-
-    if (@available(iOS 13.0, *)) {
-        if (!scene) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [self ensureOverlayOnMain];
-            });
-            return;
+        if (!self.overlayWindow) {
+            if (@available(iOS 13.0, *)) {
+                if (scene) {
+                    self.overlayWindow = [[InstagramReverbOverlayWindow alloc] initWithWindowScene:scene];
+                } else {
+                    self.overlayWindow = [[InstagramReverbOverlayWindow alloc] initWithFrame:screenBounds];
+                }
+            } else {
+                self.overlayWindow = [[InstagramReverbOverlayWindow alloc] initWithFrame:screenBounds];
+            }
+            self.overlayWindow.windowLevel = UIWindowLevelNormal + 1000.0f; // Above Reels, Stories & modals
+            self.overlayWindow.backgroundColor = [UIColor clearColor];
+            self.overlayWindow.rootViewController = [[InstagramReverbOverlayViewController alloc] init];
+            self.overlayWindow.hidden = NO;
+        } else {
+            if (@available(iOS 13.0, *)) {
+                if (scene && self.overlayWindow.windowScene != scene) {
+                    self.overlayWindow.windowScene = scene;
+                }
+            }
+            self.overlayWindow.hidden = NO;
         }
-    }
 
-    UIWindow *hostWindow = [self findHostKeyWindowInScene:scene];
-    if (!hostWindow) {
-        static int sHostRetries = 0;
-        if (sHostRetries++ < 20) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [self ensureOverlayOnMain];
-            });
-        }
-        return;
-    }
-
-    CGRect hostBounds = (hostWindow.bounds.size.width > 100.0f) ? hostWindow.bounds : screenBounds;
-    if (!self.overlayContainer) {
-        self.overlayContainer = [[InstagramReverbOverlayContainerView alloc] initWithFrame:hostBounds];
-        self.overlayContainer.backgroundColor = [UIColor clearColor];
-        self.overlayContainer.opaque = NO;
-        self.overlayContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    } else if (!CGRectEqualToRect(self.overlayContainer.frame, hostBounds)) {
-        self.overlayContainer.frame = hostBounds;
-    }
-
-    if (self.overlayContainer.superview != hostWindow) {
-        [hostWindow addSubview:self.overlayContainer];
-    }
-    [hostWindow bringSubviewToFront:self.overlayContainer];
-
-    UIView *container = self.overlayContainer;
-    if (!container) return;
+        UIView *container = self.overlayWindow.rootViewController.view;
+        if (!container) return;
 
         if (!self.floatingButton) {
             CGFloat btnSize = 44.0f;
@@ -1871,8 +1843,17 @@ static NSString *FormatDataRate(double bytesPerSec) {
 
         // Floating 1440p DASH Quality Pill in top-right
         CGFloat containerW = (container.bounds.size.width > 100.0f) ? container.bounds.size.width : screenBounds.size.width;
-        CGFloat safeTop = hostWindow.safeAreaInsets.top;
-        if (safeTop < 20.0f) safeTop = container.safeAreaInsets.top;
+        CGFloat safeTop = container.safeAreaInsets.top;
+        if (safeTop < 20.0f) safeTop = self.overlayWindow.safeAreaInsets.top;
+        if (@available(iOS 13.0, *)) {
+            if (safeTop < 20.0f && scene) {
+                for (UIWindow *w in scene.windows) {
+                    if (w != self.overlayWindow && w.safeAreaInsets.top > safeTop) {
+                        safeTop = w.safeAreaInsets.top;
+                    }
+                }
+            }
+        }
         CGFloat dashY = MAX(72.0f, safeTop + 10.0f);
         if (!self.dashPill) {
             CGFloat pillW = 130.0f;
@@ -1927,6 +1908,17 @@ static NSString *FormatDataRate(double bytesPerSec) {
             if (badgesHidden) [self.perfPill stopPolling];
         }
         sColdStart = NO;
+
+        static BOOL sGestureAdded = NO;
+        if (!sGestureAdded) {
+            UITapGestureRecognizer *twoFingerTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleHUD)];
+            twoFingerTap.numberOfTouchesRequired = 2;
+            twoFingerTap.numberOfTapsRequired = 2;
+            twoFingerTap.cancelsTouchesInView = NO;
+            [self.overlayWindow addGestureRecognizer:twoFingerTap];
+            sGestureAdded = YES;
+        }
+    });
 }
 
 - (void)toggleHUD {
@@ -1956,15 +1948,12 @@ static NSString *FormatDataRate(double bytesPerSec) {
 - (void)showHUD {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.isHUDVisible) return;
-        [self ensureOverlayOnMain];
+        if (!self.overlayWindow) [self startOverlay];
 
         [self.volumeBar revealAndResetTimer];
 
-        UIView *container = self.overlayContainer;
+        UIView *container = self.overlayWindow.rootViewController.view;
         if (!container) return;
-        if (container.superview) {
-            [container.superview bringSubviewToFront:container];
-        }
 
         CGRect winBounds = container.bounds;
 
@@ -2037,15 +2026,4 @@ static void InstagramReverbUIInit(void) {
         [[InstagramReverbHUDManager sharedManager] startOverlay];
         InstagramCacheCleaner_StartAutonomousMaintenance();
     }];
-    if (@available(iOS 13.0, *)) {
-        [[NSNotificationCenter defaultCenter] addObserverForName:UISceneDidActivateNotification
-                                                          object:nil
-                                                           queue:[NSOperationQueue mainQueue]
-                                                       usingBlock:^(NSNotification * _Nonnull note) {
-            [[InstagramReverbHUDManager sharedManager] startOverlay];
-        }];
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [[InstagramReverbHUDManager sharedManager] startOverlay];
-    });
 }
