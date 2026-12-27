@@ -91,28 +91,6 @@ static NSString *ProfSummaryString(void) {
         g_storyProg.load(), g_storyHDForced.load()];
 }
 
-// Appends one line to Documents/Instagram1440p.log, capped at ~1 MB (truncate instead of append).
-static void AppendDashLogLine(NSString *text) {
-    NSString *line = [text stringByAppendingString:@"\n"];
-    NSString *path = InstagramDash1440p_GetLogFilePath();
-    NSNumber *sz = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileSize];
-    const char *mode = (sz && sz.unsignedLongLongValue > (1024ULL * 1024ULL)) ? "w" : "a";
-    FILE *f = fopen(path.UTF8String, mode);
-    if (f) { fputs(line.UTF8String, f); fclose(f); }
-}
-
-static void ProfFlushIfDue(void) {
-    static std::atomic<long long> s_lastFlush{0};
-    long long now = (long long)ProfTicks();
-    long long last = s_lastFlush.load();
-    long long twoSecTicks = 2000000000LL * (g_profTB.denom ? g_profTB.denom : 1) /
-                            (g_profTB.numer ? g_profTB.numer : 1);
-    if (now - last < twoSecTicks) return;
-    if (!s_lastFlush.compare_exchange_strong(last, now)) return;
-
-    AppendDashLogLine(ProfSummaryString());
-}
-
 // [PROF] Public accessor so the HUD can show the live summary without a file pull.
 NSString *InstagramDash1440p_GetProfSummary(void) {
     return ProfSummaryString();
@@ -428,16 +406,11 @@ static NSString *GetRepresentationQualityLabel(id rep) {
             } @catch (...) {}
         }
     }
-    static NSString * const keys[] = {@"qualityLabel", @"FBQualityLabel", @"quality"};
-    for (size_t i = 0; i < sizeof(keys)/sizeof(keys[0]); i++) {
-        @try {
-            id val = [actual valueForKey:keys[i]];
-            if (val && [val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0) {
-                return (NSString *)val;
-            }
-        } @catch (...) {}
-    }
     return nil;
+}
+
+static inline BOOL StrContainsCI(NSString *s, NSString *needle) {
+    return (s && s.length > 0 && [s rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound);
 }
 
 static BOOL IsRepresentation1440p(CGFloat width, CGFloat height, NSString *repId, NSString *tag, NSString *qLabel, uint64_t bw, NSString *desc = nil) {
@@ -448,26 +421,26 @@ static BOOL IsRepresentation1440p(CGFloat width, CGFloat height, NSString *repId
     if (minDim >= 1200.0f || maxDim >= 2200.0f || pixels >= 2700000ULL) {
         return YES;
     }
-    NSString *rLower = [repId lowercaseString] ?: @"";
-    NSString *tLower = [tag lowercaseString] ?: @"";
-    NSString *qLower = [qLabel lowercaseString] ?: @"";
-    NSString *dLower = [desc lowercaseString] ?: @"";
+    if (width > 0.0f && height > 0.0f && !repId && !tag && !qLabel && !desc) {
+        return NO;
+    }
 
-    if ([rLower containsString:@"1539525017490074"] || [rLower containsString:@"968238693007748"] ||
-        [rLower containsString:@"1440"] || [rLower containsString:@"2k"]) {
+    if (StrContainsCI(repId, @"1539525017490074") || StrContainsCI(repId, @"968238693007748") ||
+        StrContainsCI(repId, @"1440") || StrContainsCI(repId, @"2k")) {
         return YES;
     }
-    if ([tLower containsString:@"1440"] || [tLower containsString:@"2k"] || [tLower containsString:@"fdash-1440"]) {
+    if (StrContainsCI(tag, @"1440") || StrContainsCI(tag, @"2k") || StrContainsCI(tag, @"fdash-1440")) {
         return YES;
     }
-    if ([qLower containsString:@"1440"] || [qLower containsString:@"2k"] || [qLower containsString:@"fdash-1440"]) {
+    if (StrContainsCI(qLabel, @"1440") || StrContainsCI(qLabel, @"2k") || StrContainsCI(qLabel, @"fdash-1440")) {
         return YES;
     }
-    if ([dLower containsString:@"1440"] || [dLower containsString:@"2k"] || [dLower containsString:@"fdash-1440"]) {
+    if (StrContainsCI(desc, @"1440") || StrContainsCI(desc, @"2k") || StrContainsCI(desc, @"fdash-1440")) {
         return YES;
     }
-    // High bitrate VP9 stream heuristic for 1440p DASH reels
-    if (bw >= 5500000ULL && ([tLower containsString:@"vp9"] || [rLower containsString:@"vp9"] || [qLower containsString:@"vp9"] || [dLower containsString:@"vp9"])) {
+    // High bitrate VP9 stream heuristic for 1440p DASH reels (only when dimensions are unknown)
+    if (width <= 0.0f && height <= 0.0f && bw >= 5500000ULL &&
+        (StrContainsCI(tag, @"vp9") || StrContainsCI(repId, @"vp9") || StrContainsCI(qLabel, @"vp9") || StrContainsCI(desc, @"vp9"))) {
         return YES;
     }
     return NO;
@@ -481,15 +454,14 @@ static BOOL IsRepresentation1080p(CGFloat width, CGFloat height, NSString *repId
     if (minDim >= 960.0f || maxDim >= 1700.0f || pixels >= 1600000ULL) {
         return YES;
     }
-    NSString *rLower = [repId lowercaseString] ?: @"";
-    NSString *tLower = [tag lowercaseString] ?: @"";
-    NSString *qLower = [qLabel lowercaseString] ?: @"";
-    NSString *dLower = [desc lowercaseString] ?: @"";
+    if (width > 0.0f && height > 0.0f && !repId && !tag && !qLabel && !desc) {
+        return NO;
+    }
 
-    if ([rLower containsString:@"1080"]) return YES;
-    if ([tLower containsString:@"1080"] || [tLower containsString:@"fdash-1080"]) return YES;
-    if ([qLower containsString:@"1080"] || [qLower containsString:@"fdash-1080"]) return YES;
-    if ([dLower containsString:@"1080"] || [dLower containsString:@"fdash-1080"]) return YES;
+    if (StrContainsCI(repId, @"1080")) return YES;
+    if (StrContainsCI(tag, @"1080") || StrContainsCI(tag, @"fdash-1080")) return YES;
+    if (StrContainsCI(qLabel, @"1080") || StrContainsCI(qLabel, @"fdash-1080")) return YES;
+    if (StrContainsCI(desc, @"1080") || StrContainsCI(desc, @"fdash-1080")) return YES;
     return NO;
 }
 
@@ -549,14 +521,18 @@ static void CacheRepresentationMetadata(id rep) {
         pthread_mutex_unlock(&g_cacheMutex);
         return;
     }
+    pthread_mutex_unlock(&g_cacheMutex);
 
     CGSize sz = GetRepresentationPixelDimensions(actual);
     NSString *tag = GetRepresentationEncodingTag(actual) ?: @"";
     NSString *qLabel = GetRepresentationQualityLabel(actual) ?: @"";
     uint64_t bw = GetRepresentationBitrate(actual);
 
+    pthread_mutex_lock(&g_cacheMutex);
     if (!g_repMetadataCache) {
         g_repMetadataCache = [[NSMutableDictionary alloc] init];
+    } else if (g_repMetadataCache.count >= 256) {
+        [g_repMetadataCache removeAllObjects];
     }
     g_repMetadataCache[repId] = @{
         @"width": @(sz.width),
@@ -655,12 +631,13 @@ static void UpdateActivePlaybackTelemetryFromPlayer(id player, NSString *overrid
         pthread_mutex_unlock(&g_cacheMutex);
     }
 
-    BOOL is1440 = IsRepresentation1440p(sz.width, sz.height, repId, tag, qLabel, bw);
-    BOOL is1080 = !is1440 && IsRepresentation1080p(sz.width, sz.height, repId, tag, qLabel);
+    BOOL hasDims = (sz.width > 0.0f && sz.height > 0.0f);
+    BOOL is1440 = IsRepresentation1440p(sz.width, sz.height, hasDims ? nil : repId, hasDims ? nil : tag, hasDims ? nil : qLabel, bw);
+    BOOL is1080 = !is1440 && IsRepresentation1080p(sz.width, sz.height, hasDims ? nil : repId, hasDims ? nil : tag, hasDims ? nil : qLabel);
     CGFloat minDim = MIN(sz.width, sz.height);
 
     NSString *quality = is1440 ? @"1440p" : (is1080 ? @"1080p" : [NSString stringWithFormat:@"%.0fp", minDim > 0.0f ? minDim : 1080.0f]);
-    NSString *resolution = (sz.width > 0.0f && sz.height > 0.0f) ? [NSString stringWithFormat:@"%.0fx%.0f", sz.width, sz.height] : (is1440 ? @"1440x2560" : @"1080x1920");
+    NSString *resolution = hasDims ? [NSString stringWithFormat:@"%.0fx%.0f", sz.width, sz.height] : (is1440 ? @"1440x2560" : @"1080x1920");
 
     BOOL changed = NO;
     pthread_mutex_lock(&g_stateMutex);
@@ -730,28 +707,37 @@ static id SelectTargetRepresentation_impl(NSArray *representations, BOOL isPrefe
         CGSize sz = GetRepresentationPixelDimensions(rep);
         uint64_t pixels = (uint64_t)(sz.width * sz.height);
         uint64_t bw = GetRepresentationBitrate(rep);
-        NSString *repId = GetRepresentationId(rep);
-        NSString *encodingTag = GetRepresentationEncodingTag(rep);
-        NSString *qualityLabel = GetRepresentationQualityLabel(rep);
 
-        // Fast lightweight check first (zero description formatting)
-        BOOL is1440 = IsRepresentation1440p(sz.width, sz.height, repId, encodingTag, qualityLabel, bw, nil);
-        if (!is1440 && [rep respondsToSelector:@selector(description)]) {
-            NSString *desc = [rep description];
-            is1440 = IsRepresentation1440p(sz.width, sz.height, repId, encodingTag, qualityLabel, bw, desc);
-        }
-
+        BOOL is1440 = NO;
         BOOL is1080 = NO;
-        if (!is1440) {
-            is1080 = IsRepresentation1080p(sz.width, sz.height, repId, encodingTag, qualityLabel, nil);
-            if (!is1080 && [rep respondsToSelector:@selector(description)]) {
+        if (sz.width > 0.0f && sz.height > 0.0f) {
+            // Dimensions-first fast path: avoids string/description allocations whenever width & height exist.
+            is1440 = IsRepresentation1440p(sz.width, sz.height, nil, nil, nil, bw, nil);
+            if (!is1440) {
+                is1080 = IsRepresentation1080p(sz.width, sz.height, nil, nil, nil, nil);
+            }
+        } else {
+            NSString *repId = GetRepresentationId(rep);
+            NSString *encodingTag = GetRepresentationEncodingTag(rep);
+            NSString *qualityLabel = GetRepresentationQualityLabel(rep);
+
+            is1440 = IsRepresentation1440p(sz.width, sz.height, repId, encodingTag, qualityLabel, bw, nil);
+            if (!is1440 && [rep respondsToSelector:@selector(description)]) {
                 NSString *desc = [rep description];
-                is1080 = IsRepresentation1080p(sz.width, sz.height, repId, encodingTag, qualityLabel, desc);
+                is1440 = IsRepresentation1440p(sz.width, sz.height, repId, encodingTag, qualityLabel, bw, desc);
+            }
+
+            if (!is1440) {
+                is1080 = IsRepresentation1080p(sz.width, sz.height, repId, encodingTag, qualityLabel, nil);
+                if (!is1080 && [rep respondsToSelector:@selector(description)]) {
+                    NSString *desc = [rep description];
+                    is1080 = IsRepresentation1080p(sz.width, sz.height, repId, encodingTag, qualityLabel, desc);
+                }
             }
         }
 
-        DashLog(@"[Quality Selector] Candidate rep: %@ (%@, %.0fx%.0f, %llu bps, is1440=%d, is1080=%d)",
-                repId, encodingTag, sz.width, sz.height, bw, is1440, is1080);
+        DashLog(@"[Quality Selector] Candidate rep: %.0fx%.0f, %llu bps, is1440=%d, is1080=%d",
+                sz.width, sz.height, bw, is1440, is1080);
 
         // 1. Evaluate 1440p pool (strictly prioritize 1440p resolution)
         if (is1440) {
@@ -841,7 +827,6 @@ static id SelectTargetRepresentation(NSArray *representations, BOOL isPrefetch) 
     id r = SelectTargetRepresentation_impl(representations, isPrefetch);
     g_profSelectTicks.fetch_add((long long)(ProfTicks() - t0));
     g_profSelectCalls.fetch_add(1);
-    ProfFlushIfDue();
     return r;
 }
 
@@ -892,7 +877,10 @@ static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *orig
     InstagramDashPlaylistCacheEntry *entry = objc_getAssociatedObject(owner, &kDashTargetRepKey);
     BOOL sameLadder = !isSourceLadder || ![origReps isKindOfClass:[NSArray class]] ||
                       origReps == entry.sourceReps || [origReps isEqualToArray:entry.sourceReps];
-    if (entry && entry.mode == mode && sameLadder) {
+    // Keep an already-locked playlist sticky across manual mode toggles (e.g. Vid MAX -> Vid 1080)
+    // so the active 1440p rep is not yanked mid-stream; the next reel gets the new mode.
+    // AutoFallback's CellularABR1080 rescue still invalidates so it can un-stall playback.
+    if (entry && sameLadder && (entry.mode == mode || mode != InstagramDash1440pMode_CellularABR1080)) {
         return entry;  // cache hit
     }
     if (!origReps || ![origReps isKindOfClass:[NSArray class]] || origReps.count == 0) {
@@ -907,7 +895,6 @@ static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *orig
     if (!chosen) {
         return entry;
     }
-    BOOL repick = (entry != nil);
     entry = [[InstagramDashPlaylistCacheEntry alloc] init];
     entry.mode = mode;
     entry.targetRep = chosen;
@@ -918,21 +905,7 @@ static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *orig
         entry.representations = @[ chosen ];           // quality lock (single rep)
     }
     entry.sourceReps = origReps;
-    objc_setAssociatedObject(owner, &kDashTargetRepKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-    // One line per pick: the full ladder the reel offered and what was locked. If a reel still plays 720p,
-    // this shows whether its manifest had a 1080p rep at all (server-side) or the lock missed it.
-    NSMutableArray *ladder = [NSMutableArray array];
-    for (id r in origReps) {
-        if (IsAudioRepresentation(r)) continue;
-        CGSize s = GetRepresentationPixelDimensions(r);
-        [ladder addObject:[NSString stringWithFormat:@"%.0fx%.0f@%llukbps", s.width, s.height, GetRepresentationBitrate(r) / 1000]];
-    }
-    CGSize cs = GetRepresentationPixelDimensions(chosen);
-    NSString *line = [NSString stringWithFormat:@"%@ [REEL] %@ mode=%ld cellular=%d ladder=[%@] chosen=%.0fx%.0f",
-                      [NSDate date], repick ? @"repick" : @"pick", (long)mode, g_isCellular.load() ? 1 : 0,
-                      [ladder componentsJoinedByString:@" "], cs.width, cs.height];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ AppendDashLogLine(line); });
+    objc_setAssociatedObject(owner, &kDashTargetRepKey, entry, OBJC_ASSOCIATION_RETAIN);
     return entry;
 }
 
@@ -1262,6 +1235,11 @@ static id (*orig_playlist_defaultRepresentationForTrack)(id self, SEL _cmd, NSIn
 static id Hook_Playlist_DefaultRepresentationForTrack(id self, SEL _cmd, NSInteger track) {
     DashLog(@"[FNFDashPlaylist] defaultRepresentationForTrack:%ld invoked", (long)track);
     if (track == 0 && InstagramDash1440p_IsEnabled()) {
+        InstagramDash1440pMode curMode = InstagramDash1440p_GetMode();
+        InstagramDashPlaylistCacheEntry *cached = objc_getAssociatedObject(self, &kDashTargetRepKey);
+        if (cached && cached.targetRep && (cached.mode == curMode || curMode != InstagramDash1440pMode_CellularABR1080)) {
+            return cached.targetRep;
+        }
         NSArray *reps = nil;
         if ([self respondsToSelector:@selector(representationsForTrack:)]) {
             reps = ((NSArray *(*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(representationsForTrack:), 0);
@@ -1293,17 +1271,23 @@ static void (*orig_playlist_setDefaultRepresentationTrack)(id self, SEL _cmd, id
 
 static void Hook_Playlist_SetDefaultRepresentationTrack(id self, SEL _cmd, id rep, NSInteger track) {
     if (track == 0 && InstagramDash1440p_IsEnabled()) {
-        NSArray *reps = nil;
-        if ([self respondsToSelector:@selector(representationsForTrack:)]) {
-            reps = ((NSArray *(*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(representationsForTrack:), 0);
-        }
-        if ((!reps || reps.count == 0) && [self respondsToSelector:@selector(allRepresentationsForTrack:)]) {
-            reps = ((NSArray *(*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(allRepresentationsForTrack:), 0);
-        }
-        if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
-            InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES, NO);
-            if (entry && entry.targetRep) {
-                rep = entry.targetRep;  // override default rep to the target for every enabled mode
+        InstagramDash1440pMode curMode = InstagramDash1440p_GetMode();
+        InstagramDashPlaylistCacheEntry *cached = objc_getAssociatedObject(self, &kDashTargetRepKey);
+        if (cached && cached.targetRep && (cached.mode == curMode || curMode != InstagramDash1440pMode_CellularABR1080)) {
+            rep = cached.targetRep;
+        } else {
+            NSArray *reps = nil;
+            if ([self respondsToSelector:@selector(representationsForTrack:)]) {
+                reps = ((NSArray *(*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(representationsForTrack:), 0);
+            }
+            if ((!reps || reps.count == 0) && [self respondsToSelector:@selector(allRepresentationsForTrack:)]) {
+                reps = ((NSArray *(*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(allRepresentationsForTrack:), 0);
+            }
+            if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
+                InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, reps, YES, NO);
+                if (entry && entry.targetRep) {
+                    rep = entry.targetRep;  // override default rep to the target for every enabled mode
+                }
             }
         }
     }
@@ -1333,6 +1317,13 @@ static OSStatus Hook_VTDecompressionSessionCreate(
     CFDictionaryRef destinationImageBufferAttributes,
     const void *outputCallback,
     VTDecompressionSessionRef *decompressionSessionOut) {
+
+    FourCharCode codec = videoFormatDescription ? CMFormatDescriptionGetMediaSubType(videoFormatDescription) : 0;
+    if (!InstagramDash1440p_IsEnabled() || codec != 'vp09') {
+        return orig_VTDecompressionSessionCreate ? orig_VTDecompressionSessionCreate(
+            allocator, videoFormatDescription, videoDecoderSpecification,
+            destinationImageBufferAttributes, outputCallback, decompressionSessionOut) : noErr;
+    }
 
     g_profVTCalls.fetch_add(1);   // [PROF]
     CFMutableDictionaryRef decoderSpec = NULL;
@@ -1413,7 +1404,7 @@ static void HookVTDecompressionSessionCreateOnce(void) {
 static id (*orig_vp9x_init)(id self, SEL _cmd, id delegate, void *formatDesc, CGSize videoSize, BOOL async, void *config, id pcm, NSError **error) = NULL;
 
 static id Hook_FNFDecompressionSessionForVP9X_Init(id self, SEL _cmd, id delegate, void *formatDesc, CGSize videoSize, BOOL async, void *config, id pcm, NSError **error) {
-    if (config) {
+    if (config && InstagramDash1440p_IsEnabled()) {
         uint8_t *cfg = (uint8_t *)config;
         // Verified FNFDecompressionConfig byte offsets from FBSharedFramework disassembly:
         // [0x59] enableVTForVP9: 1 -> Selects native VideoToolbox hardware decode path
@@ -1444,12 +1435,23 @@ static BOOL Hook_FNFDecompressionSessionForVP9X_UsesSoftwareDecoder(id self, SEL
     if (orig_vp9x_usesSoftwareDecoder) {   // [PROF] log the real (pre-override) decoder mode
         BOOL realSW = orig_vp9x_usesSoftwareDecoder(self, _cmd);
         (realSW ? g_profSwDecYes : g_profSwDecNo).fetch_add(1);
+        if (!InstagramDash1440p_IsEnabled()) {
+            return realSW;
+        }
+    }
+    if (!InstagramDash1440p_IsEnabled()) {
+        return NO;
     }
     // Hardware accelerated via VideoToolbox
     return NO;
 }
 
+static BOOL (*orig_abr_shouldAvoid)(id self, SEL _cmd, id rep, BOOL isIntentional) = NULL;
+
 static BOOL Hook_ReturnNO(id self, SEL _cmd, id rep, BOOL isIntentional) {
+    if (!InstagramDash1440p_IsEnabled() && orig_abr_shouldAvoid) {
+        return orig_abr_shouldAvoid(self, _cmd, rep, isIntentional);
+    }
     return NO;
 }
 
@@ -1578,7 +1580,6 @@ static BOOL StoriesMaxEnabled(void) {
 static BOOL (*orig__isProgressiveHD)(id, SEL) = NULL;
 static BOOL Hook__isProgressiveHD(id self, SEL _cmd) {
     g_storyProg.fetch_add(1);
-    ProfFlushIfDue();   // flush the [STORY] counters to the log even during story-only viewing (2s-throttled)
     if (StoriesMaxEnabled()) {
         Ivar iv = class_getInstanceVariable([self class], "_videoPlaybackItem");
         id item = iv ? object_getIvar(self, iv) : nil;   // ARC __strong id; never deref with ->
@@ -1657,7 +1658,7 @@ static void SwizzleDashClasses(void) {
         SafeSwizzleMethod(abrCls, sel_registerName("_selectQualityFromRepresentations:sequenceIndices:withAvailableBandwidth:"),
                           (IMP)Hook_ABR_SelectQualitySeqIndices, (IMP *)&orig_ABR_selectQualitySeqIndices);
         SafeSwizzleMethod(abrCls, sel_registerName("_shouldAvoidOnABR:isIntentional:"),
-                          (IMP)Hook_ReturnNO, NULL);
+                          (IMP)Hook_ReturnNO, (IMP *)&orig_abr_shouldAvoid);
     }
 
     // 4. Force Apple VideoToolbox Hardware VP9 Decoder
@@ -1716,72 +1717,6 @@ static void SwizzleDashClasses(void) {
     DashLog(@"1440p VP9 DASH hook registration pass finished");
 }
 
-// ============================================================================
-// Battery / Thermal Field Tracking  (TEMPORARY — remove after the 2-day track)
-// Appends a timestamped thermal state + battery level to Documents/InstagramBattery.log
-// on each thermal-state change plus a 5-minute heartbeat, so power/cooling can be tracked
-// over days without a Mac. Self-contained (no dependency on the [PROF] instrumentation).
-// ============================================================================
-
-static NSString *BatteryLogPath(void) {
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *docDir = paths.firstObject ?: NSTemporaryDirectory();
-    return [docDir stringByAppendingPathComponent:@"InstagramBattery.log"];
-}
-
-static NSString *ThermalStateName(NSProcessInfoThermalState s) {
-    switch (s) {
-        case NSProcessInfoThermalStateNominal:  return @"nominal";
-        case NSProcessInfoThermalStateFair:     return @"fair";
-        case NSProcessInfoThermalStateSerious:  return @"serious";
-        case NSProcessInfoThermalStateCritical: return @"critical";
-    }
-    return @"unknown";
-}
-
-static void BatteryLogSample(NSString *reason) {
-    @autoreleasepool {
-        NSProcessInfo *pi = [NSProcessInfo processInfo];
-        UIDevice *dev = [UIDevice currentDevice];
-        float level = dev.batteryLevel;  // -1.0 if unavailable
-        UIDeviceBatteryState bs = dev.batteryState;
-        NSString *bstate = (bs == UIDeviceBatteryStateCharging) ? @"charging" :
-                           (bs == UIDeviceBatteryStateFull)     ? @"full" :
-                           (bs == UIDeviceBatteryStateUnplugged)? @"unplugged" : @"unknown";
-        NSString *line = [NSString stringWithFormat:
-            @"%@  thermal=%@  battery=%@  state=%@  lowPower=%@  mode=%ld  [%@]\n",
-            [[NSDate date] description],
-            ThermalStateName(pi.thermalState),
-            (level >= 0.0f) ? [NSString stringWithFormat:@"%.0f%%", level * 100.0f] : @"n/a",
-            bstate,
-            pi.isLowPowerModeEnabled ? @"YES" : @"NO",
-            (long)InstagramDash1440p_GetMode(),
-            reason];
-        FILE *f = fopen(BatteryLogPath().UTF8String, "a");
-        if (f) { fputs(line.UTF8String, f); fclose(f); }
-    }
-}
-
-static void StartBatteryTracking(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [UIDevice currentDevice].batteryMonitoringEnabled = YES;
-            BatteryLogSample(@"launch");
-            [[NSNotificationCenter defaultCenter] addObserverForName:NSProcessInfoThermalStateDidChangeNotification
-                                                              object:nil
-                                                               queue:[NSOperationQueue mainQueue]
-                                                          usingBlock:^(NSNotification * _Nonnull note) {
-                BatteryLogSample(@"thermal-change");
-            }];
-            NSTimer *hb = [NSTimer timerWithTimeInterval:300.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
-                BatteryLogSample(@"heartbeat");
-            }];
-            [[NSRunLoop mainRunLoop] addTimer:hb forMode:NSRunLoopCommonModes];
-        });
-    });
-}
-
 static void ApplyAllDash1440pSwizzles(void) {
     static pthread_mutex_t s_mutex = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&s_mutex);
@@ -1808,7 +1743,6 @@ void InstagramDash1440p_Init(void) {
 
         HookVTDecompressionSessionCreateOnce();
         ApplyAllDash1440pSwizzles();
-        StartBatteryTracking();   // TEMP: 2-day battery/thermal field log → Documents/InstagramBattery.log
 
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                            object:nil

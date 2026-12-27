@@ -7,9 +7,11 @@
 #import <QuartzCore/QuartzCore.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <objc/runtime.h>
+#import <pthread.h>
 #import <mach/mach.h>
 #import <mach/task.h>
-#import <mach/thread_act.h>
 #import <sys/types.h>
 #import <sys/socket.h>
 #import <ifaddrs.h>
@@ -51,38 +53,19 @@ static UIButton *CreateTinyStepButton(NSString *title) {
 }
 
 // ============================================================================
-// Passthrough Overlay Window (Always Floats Above Reels, Stories & Modals)
+// Passthrough Overlay Container View (Embedded in Host Window, No 2nd UIWindow)
 // ============================================================================
-@interface InstagramReverbOverlayWindow : UIWindow
+@interface InstagramReverbOverlayContainerView : UIView
 @end
 
-@implementation InstagramReverbOverlayWindow
+@implementation InstagramReverbOverlayContainerView
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hitView = [super hitTest:point withEvent:event];
-    if (!hitView || hitView == self || hitView == self.rootViewController.view) {
+    if (!hitView || hitView == self) {
         return nil; // Pass touches through to Instagram
     }
     return hitView;
-}
-
-@end
-
-@interface InstagramReverbOverlayViewController : UIViewController
-@end
-
-@implementation InstagramReverbOverlayViewController
-
-- (BOOL)shouldAutorotate {
-    return YES;
-}
-
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
-    return UIInterfaceOrientationMaskAll;
-}
-
-- (BOOL)prefersStatusBarHidden {
-    return NO;
 }
 
 @end
@@ -719,7 +702,7 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 
         // Header: Scaled compact title + centered close + toggle
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.text = @"Reverb & Pitch";
+        _titleLabel.text = @"Reverb";
         _titleLabel.font = [UIFont boldSystemFontOfSize:10.5f];
         _titleLabel.textColor = [UIColor whiteColor];
         _titleLabel.adjustsFontSizeToFitWidth = YES;
@@ -1241,7 +1224,6 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 @property (nonatomic, strong) UIVisualEffectView *blurView;
 @property (nonatomic, strong) UIView *statusDot;
 @property (nonatomic, strong) UILabel *titleLabel;
-@property (nonatomic, assign) BOOL wasHiResCell;   // rising-edge latch: flash only when a cellular hi-res reel first goes live
 - (void)updateAppearance;
 @end
 
@@ -1363,32 +1345,18 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 
     CGSize fit = [self.titleLabel sizeThatFits:CGSizeMake(360.0f, 20.0f)];
     CGFloat targetWidth = MAX(130.0f, MIN(360.0f, fit.width + 26.0f));
+    CGFloat superW = (self.superview && self.superview.bounds.size.width > 100.0f)
+        ? self.superview.bounds.size.width
+        : [UIScreen mainScreen].bounds.size.width;
+    targetWidth = MIN(targetWidth, MAX(130.0f, superW - 18.0f));
 
     CGRect f = self.frame;
     f.size.width = targetWidth;
     f.size.height = 20.0f;
+    CGFloat maxX = MAX(6.0f, superW - f.size.width - 12.0f);
+    if (f.origin.x > maxX || f.origin.x < 6.0f) f.origin.x = maxX;
     self.frame = f;
     self.titleLabel.frame = CGRectMake(17.0f, 0.0f, targetWidth - 23.0f, 20.0f);
-
-    // Transient confirmation badge: ONLY on real cellular data (phone network, any mode), flash 2s when the
-    // on-screen reel is 1080p or better — the resolution Instagram's own cellular ABR usually won't give, so
-    // this marks the actual win. Hidden on Wi-Fi, for sub-1080p reels, before any reel loads, and at cold
-    // start. Rising-edge latched (no re-flash while it stays a cellular hi-res reel). Gated by "Badges Off".
-    BOOL realReel = ![repId isEqualToString:@"ready"];                 // "ready" is the pre-playback placeholder
-    BOOL showNow = realReel && (quality.integerValue >= 1080) && InstagramWifiSpoofer_IsCellularData();
-    if (showNow && !self.wasHiResCell) [self flash1440];
-    self.wasHiResCell = showNow;
-}
-
-- (void)flash1440 {
-    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_badgesHidden"]) return;   // badges master-off
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hide1440) object:nil];
-    self.hidden = NO;
-    [self performSelector:@selector(hide1440) withObject:nil afterDelay:2.0];
-}
-
-- (void)hide1440 {
-    self.hidden = YES;
 }
 
 @end
@@ -1749,7 +1717,7 @@ static NSString *FormatDataRate(double bytesPerSec) {
 @interface InstagramReverbHUDManager ()
 @property (nonatomic, strong) InstagramPerfHUDPill *perfPill;
 @property (nonatomic, strong) InstagramDash1440pPill *dashPill;
-@property (nonatomic, strong) InstagramReverbOverlayWindow *overlayWindow;
+@property (nonatomic, strong) InstagramReverbOverlayContainerView *overlayContainer;
 @property (nonatomic, strong) InstagramReverbFloatingButton *floatingButton;
 @property (nonatomic, strong) InstagramReverbVolumeBar *volumeBar;
 @property (nonatomic, strong) InstagramReverbHUDView *hudView;
@@ -1792,36 +1760,80 @@ static NSString *FormatDataRate(double bytesPerSec) {
     return nil;
 }
 
-- (void)startOverlay {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindowScene *scene = [self findActiveWindowScene];
-        CGRect screenBounds = [UIScreen mainScreen].bounds;
-
-        if (!self.overlayWindow) {
-            if (@available(iOS 13.0, *)) {
-                if (scene) {
-                    self.overlayWindow = [[InstagramReverbOverlayWindow alloc] initWithWindowScene:scene];
-                } else {
-                    self.overlayWindow = [[InstagramReverbOverlayWindow alloc] initWithFrame:screenBounds];
-                }
-            } else {
-                self.overlayWindow = [[InstagramReverbOverlayWindow alloc] initWithFrame:screenBounds];
-            }
-            self.overlayWindow.windowLevel = UIWindowLevelNormal + 1000.0f; // Above Reels, Stories & modals
-            self.overlayWindow.backgroundColor = [UIColor clearColor];
-            self.overlayWindow.rootViewController = [[InstagramReverbOverlayViewController alloc] init];
-            self.overlayWindow.hidden = NO;
-        } else {
-            if (@available(iOS 13.0, *)) {
-                if (scene && self.overlayWindow.windowScene != scene) {
-                    self.overlayWindow.windowScene = scene;
-                }
-            }
-            self.overlayWindow.hidden = NO;
+- (UIWindow *)findHostKeyWindowInScene:(UIWindowScene *)scene {
+    NSArray<UIWindow *> *windows = nil;
+    if (@available(iOS 13.0, *)) {
+        if (scene) windows = scene.windows;
+    }
+    if (!windows) {
+        windows = [UIApplication sharedApplication].windows;
+    }
+    UIWindow *fallback = nil;
+    for (UIWindow *w in windows) {
+        if (w.hidden || w.alpha <= 0.01f) continue;
+        if (w.windowLevel != UIWindowLevelNormal) continue;
+        if (w.bounds.size.width < 200.0f || w.bounds.size.height < 200.0f) continue;
+        NSString *cls = NSStringFromClass([w class]);
+        if ([cls containsString:@"Keyboard"] || [cls containsString:@"TextEffects"] || [cls containsString:@"StatusBar"]) {
+            continue;
         }
+        if (w.isKeyWindow) return w;
+        if (!fallback) fallback = w;
+    }
+    return fallback;
+}
 
-        UIView *container = self.overlayWindow.rootViewController.view;
-        if (!container) return;
+- (void)startOverlay {
+    if ([NSThread isMainThread]) {
+        [self ensureOverlayOnMain];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self ensureOverlayOnMain];
+        });
+    }
+}
+
+- (void)ensureOverlayOnMain {
+    UIWindowScene *scene = [self findActiveWindowScene];
+    CGRect screenBounds = [UIScreen mainScreen].bounds;
+
+    if (@available(iOS 13.0, *)) {
+        if (!scene) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self ensureOverlayOnMain];
+            });
+            return;
+        }
+    }
+
+    UIWindow *hostWindow = [self findHostKeyWindowInScene:scene];
+    if (!hostWindow) {
+        static int sHostRetries = 0;
+        if (sHostRetries++ < 20) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self ensureOverlayOnMain];
+            });
+        }
+        return;
+    }
+
+    CGRect hostBounds = (hostWindow.bounds.size.width > 100.0f) ? hostWindow.bounds : screenBounds;
+    if (!self.overlayContainer) {
+        self.overlayContainer = [[InstagramReverbOverlayContainerView alloc] initWithFrame:hostBounds];
+        self.overlayContainer.backgroundColor = [UIColor clearColor];
+        self.overlayContainer.opaque = NO;
+        self.overlayContainer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    } else if (!CGRectEqualToRect(self.overlayContainer.frame, hostBounds)) {
+        self.overlayContainer.frame = hostBounds;
+    }
+
+    if (self.overlayContainer.superview != hostWindow) {
+        [hostWindow addSubview:self.overlayContainer];
+    }
+    [hostWindow bringSubviewToFront:self.overlayContainer];
+
+    UIView *container = self.overlayContainer;
+    if (!container) return;
 
         if (!self.floatingButton) {
             CGFloat btnSize = 44.0f;
@@ -1858,39 +1870,47 @@ static NSString *FormatDataRate(double bytesPerSec) {
         // }
 
         // Floating 1440p DASH Quality Pill in top-right
+        CGFloat containerW = (container.bounds.size.width > 100.0f) ? container.bounds.size.width : screenBounds.size.width;
+        CGFloat safeTop = hostWindow.safeAreaInsets.top;
+        if (safeTop < 20.0f) safeTop = container.safeAreaInsets.top;
+        CGFloat dashY = MAX(72.0f, safeTop + 10.0f);
         if (!self.dashPill) {
             CGFloat pillW = 130.0f;
             CGFloat pillH = 20.0f;
-            CGFloat initialX = container.bounds.size.width - pillW - 12.0f;
-            CGFloat initialY = 54.0f; // Below status bar notch
-            self.dashPill = [[InstagramDash1440pPill alloc] initWithFrame:CGRectMake(initialX, initialY, pillW, pillH)];
+            CGFloat initialX = containerW - pillW - 12.0f;
+            self.dashPill = [[InstagramDash1440pPill alloc] initWithFrame:CGRectMake(initialX, dashY, pillW, pillH)];
+            self.dashPill.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
             [container addSubview:self.dashPill];
-            [self.dashPill updateAppearance];
         } else if (!self.dashPill.superview) {
             [container addSubview:self.dashPill];
-            [self.dashPill updateAppearance];
         }
+        self.dashPill.hidden = NO;
+        [self.dashPill updateAppearance];
+        CGRect df = self.dashPill.frame;
+        if (df.origin.y < dashY) df.origin.y = dashY;
+        CGFloat maxDashX = MAX(6.0f, containerW - df.size.width - 12.0f);
+        if (df.origin.x < 6.0f || df.origin.x > maxDashX) df.origin.x = maxDashX;
+        self.dashPill.frame = df;
+        [container bringSubviewToFront:self.dashPill];
 
         // Floating Performance Telemetry Pill right underneath dashPill
         if (!self.perfPill) {
             CGFloat perfW = 160.0f;
             CGFloat perfH = 20.0f;
-            CGFloat initialX = container.bounds.size.width - perfW - 12.0f;
-            CGFloat initialY = 78.0f; // Directly below dashPill (54.0f + 20.0f + 4.0f)
+            CGFloat initialX = containerW - perfW - 12.0f;
+            CGFloat initialY = dashY + 24.0f;
             self.perfPill = [[InstagramPerfHUDPill alloc] initWithFrame:CGRectMake(initialX, initialY, perfW, perfH)];
             [container addSubview:self.perfPill];
         } else if (!self.perfPill.superview) {
             [container addSubview:self.perfPill];
         }
 
-        // Apply the saved "badges hidden" preference (and stop perf polling when hidden → battery).
+        // Apply the saved "badges hidden" preference to the perf badge (stops 2s polling when hidden → battery).
+        // Keep the DASH format/repId pill visible so 1440p/1080p enforcement can be verified at a glance.
         BOOL badgesHidden = [[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_badgesHidden"];
-        // The 1440p quality pill is now a transient 2s flash driven by actual-1440p playback (see the pill's
-        // updateAppearance/flash1440). It is hidden at cold start and all other times — never persistent.
-        self.dashPill.hidden = YES;
         static BOOL sColdStart = YES;
         if (sColdStart && badgesHidden) {
-            // Cold start with badges off: flash the perf badge for 10s so the user can confirm the tweak is
+            // Cold start with perf badge off: flash the perf badge for 10s so the user can confirm the tweak is
             // live, then hide. Only on cold start — warm foregrounds keep it hidden. Doesn't change the pref.
             self.perfPill.hidden = NO;
             [self.perfPill startPolling];
@@ -1907,17 +1927,6 @@ static NSString *FormatDataRate(double bytesPerSec) {
             if (badgesHidden) [self.perfPill stopPolling];
         }
         sColdStart = NO;
-
-        static BOOL sGestureAdded = NO;
-        if (!sGestureAdded) {
-            UITapGestureRecognizer *twoFingerTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleHUD)];
-            twoFingerTap.numberOfTouchesRequired = 2;
-            twoFingerTap.numberOfTapsRequired = 2;
-            twoFingerTap.cancelsTouchesInView = NO;
-            [self.overlayWindow addGestureRecognizer:twoFingerTap];
-            sGestureAdded = YES;
-        }
-    });
 }
 
 - (void)toggleHUD {
@@ -1930,15 +1939,14 @@ static NSString *FormatDataRate(double bytesPerSec) {
 }
 
 - (BOOL)toggleBadges {
-    // Master switch, driven by the stored pref (the 1440p pill self-manages its 2s flash, gated by this pref;
-    // this toggle governs the persistent perf badge and silences the pill when off).
     BOOL hidden = ![[NSUserDefaults standardUserDefaults] boolForKey:@"InstagramReverb_badgesHidden"];
     [[NSUserDefaults standardUserDefaults] setBool:hidden forKey:@"InstagramReverb_badgesHidden"];
+    self.dashPill.hidden = hidden;
     self.perfPill.hidden = hidden;
     if (hidden) {
-        self.dashPill.hidden = YES;         // cancel any in-flight 1440p flash immediately
         [self.perfPill stopPolling];        // also stops the 2s CPU/GPU/net sampling → saves battery
     } else {
+        [self.dashPill updateAppearance];
         [self.perfPill startPolling];
         [self.perfPill refreshMetrics];
     }
@@ -1948,12 +1956,15 @@ static NSString *FormatDataRate(double bytesPerSec) {
 - (void)showHUD {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.isHUDVisible) return;
-        if (!self.overlayWindow) [self startOverlay];
+        [self ensureOverlayOnMain];
 
         [self.volumeBar revealAndResetTimer];
 
-        UIView *container = self.overlayWindow.rootViewController.view;
+        UIView *container = self.overlayContainer;
         if (!container) return;
+        if (container.superview) {
+            [container.superview bringSubviewToFront:container];
+        }
 
         CGRect winBounds = container.bounds;
 
@@ -2026,4 +2037,15 @@ static void InstagramReverbUIInit(void) {
         [[InstagramReverbHUDManager sharedManager] startOverlay];
         InstagramCacheCleaner_StartAutonomousMaintenance();
     }];
+    if (@available(iOS 13.0, *)) {
+        [[NSNotificationCenter defaultCenter] addObserverForName:UISceneDidActivateNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                       usingBlock:^(NSNotification * _Nonnull note) {
+            [[InstagramReverbHUDManager sharedManager] startOverlay];
+        }];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [[InstagramReverbHUDManager sharedManager] startOverlay];
+    });
 }

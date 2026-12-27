@@ -53,145 +53,6 @@ typedef struct section section_t;
 #endif
 
 // ============================================================================
-// Runtime File-Based Diagnostic Logger & Crash Reporter (Auto-Capped to 256 KB)
-// ============================================================================
-static FILE *g_logFile = NULL;
-static char g_logFilePath[1024] = {0};
-static char g_crashFilePath[1024] = {0};
-static pthread_mutex_t g_logMutex = PTHREAD_MUTEX_INITIALIZER;
-
-static void SanitizeTweakLogs(void) {
-    @autoreleasepool {
-        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        NSString *docDir = paths.firstObject;
-        if (!docDir) return;
-
-        NSFileManager *fm = [NSFileManager defaultManager];
-
-        // 1. Cap / rotate InstagramReverb.log if it exists and exceeds 256 KB
-        NSString *logPath = [docDir stringByAppendingPathComponent:@"InstagramReverb.log"];
-        NSDictionary *attrs = [fm attributesOfItemAtPath:logPath error:nil];
-        if (attrs && [attrs fileSize] > (256 * 1024)) {
-            [fm removeItemAtPath:logPath error:nil];
-        }
-
-        // 2. Remove historical unneeded Instagram1440p.log dumps
-        NSString *p1440Log = [docDir stringByAppendingPathComponent:@"Instagram1440p.log"];
-        if ([fm fileExistsAtPath:p1440Log]) {
-            [fm removeItemAtPath:p1440Log error:nil];
-        }
-
-        // 3. Cap InstagramReverb_crash.log if it exceeds 64 KB
-        NSString *crashPath = [docDir stringByAppendingPathComponent:@"InstagramReverb_crash.log"];
-        NSDictionary *crashAttrs = [fm attributesOfItemAtPath:crashPath error:nil];
-        if (crashAttrs && [crashAttrs fileSize] > (64 * 1024)) {
-            [fm removeItemAtPath:crashPath error:nil];
-        }
-    }
-}
-
-static void IGLog(const char *format, ...) {
-    char msg[1024];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(msg, sizeof(msg), format, args);
-    va_end(args);
-
-    // 1. Console / os_log
-    NSLog(@"[InstagramReverb] %s", msg);
-
-#if defined(DEBUG) || defined(ENABLE_PERSISTENT_LOGGING)
-    // 2. Thread-safe size-capped persistent file logging (max 256 KB)
-    pthread_mutex_lock(&g_logMutex);
-    if (g_logFilePath[0]) {
-        if (!g_logFile) {
-            g_logFile = fopen(g_logFilePath, "a");
-        }
-        if (g_logFile) {
-            long currentSize = ftell(g_logFile);
-            if (currentSize > (256 * 1024)) {
-                fclose(g_logFile);
-                g_logFile = fopen(g_logFilePath, "w");
-            }
-            if (g_logFile) {
-                time_t rawtime;
-                struct tm *timeinfo;
-                char timeBuf[32];
-                time(&rawtime);
-                timeinfo = localtime(&rawtime);
-                strftime(timeBuf, sizeof(timeBuf), "%H:%M:%S", timeinfo);
-                fprintf(g_logFile, "[%s] %s\n", timeBuf, msg);
-                fflush(g_logFile);
-            }
-        }
-    }
-    pthread_mutex_unlock(&g_logMutex);
-#endif
-}
-
-// POSIX Signal Handler for hardware faults
-static void SignalCrashHandler(int sig, siginfo_t *info, void *context) {
-    const char *sigName = (sig == SIGSEGV) ? "SIGSEGV (Segmentation Fault)" :
-                          (sig == SIGBUS)  ? "SIGBUS (Bus Error / Bad Memory Access)" :
-                          (sig == SIGABRT) ? "SIGABRT (Abort / Assertion Failure)" :
-                          (sig == SIGILL)  ? "SIGILL (Illegal Instruction)" : "UNKNOWN SIGNAL";
-
-    const char *targetPath = g_crashFilePath[0] ? g_crashFilePath : "/tmp/InstagramReverb_crash.log";
-    int openFlags = O_WRONLY | O_CREAT;
-    struct stat st;
-    if (stat(targetPath, &st) == 0 && st.st_size > (64 * 1024)) {
-        openFlags |= O_TRUNC;
-    } else {
-        openFlags |= O_APPEND;
-    }
-
-    int fd = open(targetPath, openFlags, 0644);
-    if (fd >= 0) {
-        time_t rawtime;
-        time(&rawtime);
-        char header[512];
-        int hlen = snprintf(header, sizeof(header),
-            "\n==================================================================\n"
-            "FATAL CRASH TRAPPED BY INSTAGRAM REVERB\n"
-            "Timestamp: %ld\n"
-            "Signal: %d -> %s\n"
-            "Fault Address: %p\n"
-            "Thread: %p\n"
-            "------------------------------------------------------------------\n"
-            "Backtrace Frames:\n",
-            (long)rawtime, sig, sigName, info ? info->si_addr : NULL, (void *)pthread_self());
-        write(fd, header, hlen);
-
-        void *callstack[64];
-        int frames = backtrace(callstack, 64);
-        char **symbols = backtrace_symbols(callstack, frames);
-        if (symbols) {
-            for (int i = 0; i < frames; ++i) {
-                char frameBuf[512];
-                int flen = snprintf(frameBuf, sizeof(frameBuf), "  [%02d] %s\n", i, symbols[i]);
-                write(fd, frameBuf, flen);
-            }
-            free(symbols);
-        }
-        write(fd, "==================================================================\n", 67);
-        fsync(fd);
-        close(fd);
-    }
-
-    signal(sig, SIG_DFL);
-}
-
-static void UncaughtExceptionHandler(NSException *exception) {
-    // IGLog("[CRASH] Uncaught NSException: %s Reason: %s",
-    //       [exception.name UTF8String] ?: "Unknown",
-    //       [exception.reason UTF8String] ?: "None");
-    NSArray *stack = [exception callStackSymbols];
-    // for (NSString *frame in stack) {
-    //     IGLog("  %s", [frame UTF8String]);
-    // }
-}
-
-// ============================================================================
 // DSP Architecture: Schroeder-Moorer Reverb + Time-Domain Pitch Shifter
 // ============================================================================
 #define COMB_COUNT 4
@@ -531,8 +392,10 @@ static void DSPDestroyInstance(ReverbDSP *dsp) {
 // Sync params + process one buffer, timing the DSP work for the [PROF] HUD readout.
 static inline void DSPProcess(ReverbDSP *dsp, UInt32 frames, AudioBufferList *ioData) {
     uint64_t t0 = mach_absolute_time();
-    uint64_t expected = 0;
-    atomic_compare_exchange_strong(&g_revStartTick, &expected, t0);  // [PROF] first buffer = origin
+    if (atomic_load_explicit(&g_revStartTick, memory_order_relaxed) == 0) {
+        uint64_t expected = 0;
+        atomic_compare_exchange_strong(&g_revStartTick, &expected, t0);  // [PROF] first buffer = origin
+    }
     DSPSyncParams(dsp);
     ProcessAudioBufferList(dsp, frames, ioData);
     atomic_fetch_add(&g_revTicks, mach_absolute_time() - t0);  // [PROF]
@@ -631,7 +494,17 @@ static OSStatus (*real_MTAudioProcessingTapGetSourceAudio)(
 #define MAX_FNF_AQS 32
 static AudioQueueRef g_fnfAQs[MAX_FNF_AQS] = {NULL};
 static pthread_mutex_t g_fnfMutex = PTHREAD_MUTEX_INITIALIZER;
-static __thread bool s_inFNFCreateAudioQueue = false;
+static pthread_key_t g_fnfThreadKey;
+static pthread_once_t g_fnfThreadKeyOnce = PTHREAD_ONCE_INIT;
+static void MakeFNFThreadKey(void) { pthread_key_create(&g_fnfThreadKey, NULL); }
+static inline void SetInFNFCreateAQ(bool active) {
+    pthread_once(&g_fnfThreadKeyOnce, MakeFNFThreadKey);
+    pthread_setspecific(g_fnfThreadKey, active ? (void *)1 : NULL);
+}
+static inline bool GetInFNFCreateAQ(void) {
+    pthread_once(&g_fnfThreadKeyOnce, MakeFNFThreadKey);
+    return pthread_getspecific(g_fnfThreadKey) != NULL;
+}
 
 static void RegisterFNFAudioQueue(AudioQueueRef aq) {
     if (!aq) return;
@@ -694,7 +567,7 @@ static OSStatus MyAudioQueueNewOutput(
 
     if (err == noErr && outAQ && *outAQ) {
         AudioQueueRef aq = *outAQ;
-        bool isFNF = s_inFNFCreateAudioQueue;
+        bool isFNF = GetInFNFCreateAQ();
         if (!isFNF && inUserData) {
             const char *cls = object_getClassName((__bridge id)inUserData);
             if (cls && strstr(cls, "FNF")) {
@@ -831,20 +704,22 @@ static OSStatus MyAudioQueueStart(AudioQueueRef inAQ, const AudioTimeStamp *inSt
 
 static OSStatus MyAudioQueueDispose(AudioQueueRef inAQ, Boolean inImmediate) {
     ReverbDSP *dspToFree = NULL;
+    AudioQueueProcessingTapRef tapToDispose = NULL;
     if (inAQ) {
         RemoveFNFAudioQueue(inAQ);
         pthread_mutex_lock(&g_aqMutex);
         for (int i = 0; i < MAX_TRACKED_AQS; ++i) {
             if (g_trackedAQs[i].active && g_trackedAQs[i].aq == inAQ) {
-                if (g_trackedAQs[i].tap) {
-                    AudioQueueProcessingTapDispose(g_trackedAQs[i].tap);
-                }
+                tapToDispose = g_trackedAQs[i].tap;
                 dspToFree = g_trackedAQs[i].dsp;
                 memset(&g_trackedAQs[i], 0, sizeof(TrackedAQ));
                 break;
             }
         }
         pthread_mutex_unlock(&g_aqMutex);
+    }
+    if (tapToDispose) {
+        AudioQueueProcessingTapDispose(tapToDispose);
     }
     if (dspToFree) {
         // Deferred free: Apple doesn't document whether tap disposal waits for an in-flight render
@@ -878,11 +753,11 @@ static void swizzled_FNF_createAudioQueue(id self, SEL _cmd) {
         holder.dsp = dsp;
         objc_setAssociatedObject(self, &kFNFDSPKey, holder, OBJC_ASSOCIATION_RETAIN);  // atomic: safe vs RT reads
     }
-    s_inFNFCreateAudioQueue = true;
+    SetInFNFCreateAQ(true);
     if (orig_FNF_createAudioQueue) {
         orig_FNF_createAudioQueue(self, _cmd);
     }
-    s_inFNFCreateAudioQueue = false;
+    SetInFNFCreateAQ(false);
 }
 
 static void swizzled_FNF_removeAudioQueue(id self, SEL _cmd) {
@@ -976,14 +851,8 @@ static void MyMTTapFinalize(MTAudioProcessingTapRef tap) {
     DSPDestroyInstance(dsp);
 }
 
-static void AttachAudioMixToPlayerItem(AVPlayerItem *item) {
-    if (!item || item.audioMix) return;
-
-    AVAsset *asset = item.asset;
-    if (!asset) return;
-
-    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-    if (tracks.count == 0) return;
+static void ApplyAudioMixToPlayerItem(AVPlayerItem *item, NSArray<AVAssetTrack *> *tracks) {
+    if (!item || item.audioMix || tracks.count == 0) return;
 
     MTAudioProcessingTapCallbacks callbacks;
     memset(&callbacks, 0, sizeof(callbacks));
@@ -1007,6 +876,31 @@ static void AttachAudioMixToPlayerItem(AVPlayerItem *item) {
         CFRelease(tap);
         // IGLog("[AVPlayerItem] Successfully attached MTAudioProcessingTap audioMix to %p", item);
     }
+}
+
+static void AttachAudioMixToPlayerItem(AVPlayerItem *item) {
+    if (!item || item.audioMix) return;
+
+    AVAsset *asset = item.asset;
+    if (!asset) return;
+
+    if ([asset statusOfValueForKey:@"tracks" error:nil] == AVKeyValueStatusLoaded) {
+        ApplyAudioMixToPlayerItem(item, [asset tracksWithMediaType:AVMediaTypeAudio]);
+        return;
+    }
+
+    __weak AVPlayerItem *weakItem = item;
+    [asset loadValuesAsynchronouslyForKeys:@[@"tracks"] completionHandler:^{
+        if ([asset statusOfValueForKey:@"tracks" error:nil] != AVKeyValueStatusLoaded) return;
+        NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+        if (tracks.count == 0) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong AVPlayerItem *strongItem = weakItem;
+            if (strongItem) {
+                ApplyAudioMixToPlayerItem(strongItem, tracks);
+            }
+        });
+    }];
 }
 
 static id (*orig_AVPlayerItem_initWithAsset)(id, SEL, AVAsset *, NSArray *) = NULL;
@@ -1370,37 +1264,7 @@ void InstagramReverb_ResetDefaults(void) {
 // ============================================================================
 __attribute__((constructor))
 static void InstagramReverbInit(void) {
-    // 1. Install Signal Crash Handler (SIGSEGV, SIGBUS, SIGABRT, SIGILL)
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_sigaction = SignalCrashHandler;
-    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGBUS, &sa, NULL);
-    sigaction(SIGABRT, &sa, NULL);
-    sigaction(SIGILL, &sa, NULL);
-
-    // NSSetUncaughtExceptionHandler(&UncaughtExceptionHandler);
-
-    // 2. Initialize Persistent Paths and Sanitize Tweak Logs (Zero Uncapped Leaks)
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *docDir = paths.firstObject;
-    if (docDir) {
-        NSString *logPath = [docDir stringByAppendingPathComponent:@"InstagramReverb.log"];
-        NSString *crashPath = [docDir stringByAppendingPathComponent:@"InstagramReverb_crash.log"];
-        snprintf(g_logFilePath, sizeof(g_logFilePath), "%s", [logPath UTF8String]);
-        snprintf(g_crashFilePath, sizeof(g_crashFilePath), "%s", [crashPath UTF8String]);
-        SanitizeTweakLogs();
-    }
-
-    // IGLog("==================================================================");
-    // IGLog("InstagramReverb Multi-Tier Engine Initializing... PID: %d, App: %s",
-    //       getpid(), [[[NSBundle mainBundle] bundleIdentifier] UTF8String] ?: "Unknown");
-    // IGLog("Log file: %s", g_logFilePath[0] ? g_logFilePath : "Failed to resolve Documents dir");
-    // IGLog("Crash log file: %s", g_crashFilePath[0] ? g_crashFilePath : "Failed to resolve Documents dir");
-
-    // 3. Initialize DSP state
+    // Initialize DSP state
     memset(&g_dsp, 0, sizeof(ReverbDSP));
     pthread_mutex_init(&g_dsp.lock, NULL);
 
