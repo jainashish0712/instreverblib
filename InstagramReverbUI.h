@@ -13,7 +13,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)showHUD;
 - (void)hideHUD;
 - (void)toggleHUD;
+- (BOOL)toggleBadges;
 
 @end
+
+void InstagramCacheCleaner_StartAutonomousMaintenance(void);
+uint64_t InstagramCacheCleaner_PerformClean(NSTimeInterval minAgeSeconds);
+void InstagramCacheCleaner_CheckpointSQLiteWAL(void);
 
 NS_ASSUME_NONNULL_END

@@ -1,14 +1,24 @@
-// IGReverbUI.m - floating 🎛️ button + Reverb & Pitch panel for InstagramReverb.
-// Reused from instreverblib/InstagramReverbUI.m: pass-through overlay window, draggable button, the panel with
-// enable switch and Pitch / Reverb / Room sliders with +/- steppers, Reset. Dropped (Instagram-only): volume bar,
-// cache cleaner, 1440p / perf pills, image toggle. New: 16-band EQ (bar strip to pick a band, Freq and Gain rows),
-// 3 EQ presets, status bar + rotation follow YouTube, button position is remembered, panel and button stay on screen.
+// InstagramReverbUI.m - floating 🎛️ button + Reverb & Pitch panel (YTReverb Geode + IR + Preamp + EQ UI + Instagram action buttons & pills).
 #import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/QuartzCore.h>
+#import <mach/mach.h>
+#import <mach/task.h>
+#import <sys/types.h>
+#import <sys/socket.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <dlfcn.h>
 #import "InstagramReverb.h"
 #import "InstagramReverbUI.h"
+#import "InstagramDash1440p.h"
+#import "InstagramWifiSpoofer.h"
 
 #define ACCENT_COLOR [UIColor colorWithRed:(29.0f / 255.0f) green:(185.0f / 255.0f) blue:(84.0f / 255.0f) alpha:1.0f]
 static NSString *const kButtonCenterKey = @"InstagramReverb.ButtonCenter";
+static NSString *const kBadgesHiddenKey = @"InstagramReverb_badgesHidden";
+static NSString *const kStoriesMaxKey = @"InstagramReverb_storiesMax";
 
 static UIImage *CreateCompactThumb(CGFloat diameter) {
     CGFloat canvasSize = diameter + 4.0f;
@@ -51,11 +61,13 @@ static NSString *DBText(float dB) {
 static CGPoint ClampCenter(CGPoint center, CGSize size, CGRect bounds, UIEdgeInsets margin) {
     CGFloat minX = size.width / 2.0f + margin.left, maxX = bounds.size.width - size.width / 2.0f - margin.right;
     CGFloat minY = size.height / 2.0f + margin.top, maxY = bounds.size.height - size.height / 2.0f - margin.bottom;
-    return CGPointMake(MAX(minX, MIN(maxX, center.x)), MAX(minY, MIN(maxY, center.y)));
+    CGFloat x = (minX <= maxX) ? MAX(minX, MIN(maxX, center.x)) : CGRectGetMidX(bounds);
+    CGFloat y = (minY <= maxY) ? MAX(minY, MIN(maxY, center.y)) : CGRectGetMidY(bounds);
+    return CGPointMake(x, y);
 }
 
 // ============================================================================
-// Pass-through overlay window (never key; status bar and rotation follow YouTube's own top screen)
+// Pass-through overlay window (never key; status bar and rotation follow app top screen)
 // ============================================================================
 @interface IGRevOverlayWindow : UIWindow
 @end
@@ -63,7 +75,7 @@ static CGPoint ClampCenter(CGPoint center, CGSize size, CGRect bounds, UIEdgeIns
 @implementation IGRevOverlayWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hitView = [super hitTest:point withEvent:event];
-    if (!hitView || hitView == self || hitView == self.rootViewController.view) return nil;  // touch goes to YouTube
+    if (!hitView || hitView == self || hitView == self.rootViewController.view) return nil;
     return hitView;
 }
 - (BOOL)canBecomeKeyWindow {
@@ -109,8 +121,19 @@ static UIViewController *AppTopViewController(void) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    for (UIView *v in self.view.subviews)  // keep the button and panel on screen after rotation
+    Class hudCls = NSClassFromString(@"IGRevHUDView");
+    for (UIView *v in self.view.subviews) {  // keep the button, pills, and panel on screen after rotation
+        if (hudCls && [v isKindOfClass:hudCls] && CGAffineTransformIsIdentity(v.transform)) {
+            CGFloat maxH = MAX(200.0f, self.view.bounds.size.height - 60.0f);
+            CGFloat targetH = MIN(401.5f, maxH);
+            if (fabs(v.bounds.size.height - targetH) > 0.5f) {
+                CGRect b = v.bounds;
+                b.size.height = targetH;
+                v.bounds = b;
+            }
+        }
         v.center = ClampCenter(v.center, v.bounds.size, self.view.bounds, UIEdgeInsetsMake(40, 6, 25, 6));
+    }
 }
 @end
 
@@ -262,11 +285,540 @@ static UIViewController *AppTopViewController(void) {
 @end
 
 // ============================================================================
+// Autonomous & Manual App Container Cache Cleaner
+// ============================================================================
+static void InstagramCacheCleaner_CheckpointDatabaseAtPath(NSString *dbPath) {
+    if (!dbPath || dbPath.length == 0) return;
+
+    typedef int (*sqlite3_open_v2_f)(const char *filename, void **ppDb, int flags, const char *zVfs);
+    typedef int (*sqlite3_exec_f)(void *db, const char *sql, int (*callback)(void*,int,char**,char**), void *arg, char **errmsg);
+    typedef int (*sqlite3_close_f)(void *db);
+
+    static sqlite3_open_v2_f s_open = NULL;
+    static sqlite3_exec_f s_exec = NULL;
+    static sqlite3_close_f s_close = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/usr/lib/libsqlite3.dylib", RTLD_LAZY | RTLD_GLOBAL);
+        if (!handle) handle = RTLD_DEFAULT;
+        s_open = (sqlite3_open_v2_f)dlsym(handle, "sqlite3_open_v2");
+        s_exec = (sqlite3_exec_f)dlsym(handle, "sqlite3_exec");
+        s_close = (sqlite3_close_f)dlsym(handle, "sqlite3_close");
+    });
+    if (!s_open || !s_exec || !s_close) return;
+
+    void *db = NULL;
+    if (s_open([dbPath UTF8String], &db, 0x00000002, NULL) == 0 && db) {
+        char *errmsg = NULL;
+        s_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, &errmsg);
+        s_close(db);
+    }
+}
+
+void InstagramCacheCleaner_CheckpointSQLiteWAL(void) {
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray *searchPaths = @[
+            NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject ?: @"",
+            NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @""
+        ];
+        for (NSString *dirPath in searchPaths) {
+            if (dirPath.length == 0 || ![fm fileExistsAtPath:dirPath]) continue;
+            NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:dirPath];
+            NSString *file = nil;
+            while ((file = [enumerator nextObject]) != nil) {
+                if ([file hasSuffix:@".db"]) {
+                    NSString *fullPath = [dirPath stringByAppendingPathComponent:file];
+                    if ([fm fileExistsAtPath:[fullPath stringByAppendingString:@"-wal"]]) {
+                        InstagramCacheCleaner_CheckpointDatabaseAtPath(fullPath);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static uint64_t SweepDirectoryForStaleFiles(NSString *dirPath, NSTimeInterval minAgeSeconds, NSFileManager *fm, NSDate *now) {
+    if (!dirPath || dirPath.length == 0 || ![fm fileExistsAtPath:dirPath]) return 0;
+    uint64_t freed = 0;
+    NSArray *files = [fm contentsOfDirectoryAtPath:dirPath error:nil];
+    if (!files) return 0;
+
+    for (NSString *sub in files) {
+        NSString *fullPath = [dirPath stringByAppendingPathComponent:sub];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:fullPath isDirectory:&isDir]) {
+            if (isDir) {
+                freed += SweepDirectoryForStaleFiles(fullPath, minAgeSeconds, fm, now);
+                NSArray *remaining = [fm contentsOfDirectoryAtPath:fullPath error:nil];
+                if (remaining && remaining.count == 0) [fm removeItemAtPath:fullPath error:nil];
+            } else {
+                NSDictionary *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
+                NSDate *modDate = attrs[NSFileModificationDate];
+                if (modDate && [now timeIntervalSinceDate:modDate] >= minAgeSeconds) {
+                    uint64_t size = [attrs fileSize];
+                    if ([fm removeItemAtPath:fullPath error:nil]) freed += size;
+                }
+            }
+        }
+    }
+    return freed;
+}
+
+uint64_t InstagramCacheCleaner_PerformClean(NSTimeInterval minAgeSeconds) {
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSDate *now = [NSDate date];
+        uint64_t totalFreed = 0;
+        NSString *cachesDir = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        if (cachesDir) {
+            NSArray *targets = @[
+                [cachesDir stringByAppendingPathComponent:@"com.burbn.instagram/VideoCache"],
+                [cachesDir stringByAppendingPathComponent:@"com.burbn.instagram/fsCachedData"],
+                [cachesDir stringByAppendingPathComponent:@"FNFVideoCache"],
+                [cachesDir stringByAppendingPathComponent:@"VideoCache"],
+                [cachesDir stringByAppendingPathComponent:@"FNF"],
+                [cachesDir stringByAppendingPathComponent:@"IGDiskCache"],
+                [cachesDir stringByAppendingPathComponent:@"WebKit"],
+                [cachesDir stringByAppendingPathComponent:@"com.burbn.instagram"]
+            ];
+            for (NSString *target in targets) totalFreed += SweepDirectoryForStaleFiles(target, minAgeSeconds, fm, now);
+        }
+        NSString *tmpDir = NSTemporaryDirectory();
+        if (tmpDir) totalFreed += SweepDirectoryForStaleFiles(tmpDir, minAgeSeconds, fm, now);
+        return totalFreed;
+    }
+}
+
+static NSString *FormatByteCount(uint64_t bytes) {
+    if (bytes >= (1024ULL * 1024ULL * 1024ULL)) return [NSString stringWithFormat:@"%.1f GB", bytes / (1024.0 * 1024.0 * 1024.0)];
+    if (bytes >= (1024ULL * 1024ULL)) return [NSString stringWithFormat:@"%.0f MB", bytes / (1024.0 * 1024.0)];
+    if (bytes >= 1024ULL) return [NSString stringWithFormat:@"%.0f KB", bytes / 1024.0];
+    return [NSString stringWithFormat:@"%llu B", bytes];
+}
+
+void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
+    static NSTimeInterval s_lastAutoCleanTimestamp = 0;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (s_lastAutoCleanTimestamp > 0 && (now - s_lastAutoCleanTimestamp) < (12.0 * 3600.0)) return;
+    s_lastAutoCleanTimestamp = now;
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        InstagramCacheCleaner_PerformClean(2.0 * 86400.0);
+        InstagramCacheCleaner_CheckpointSQLiteWAL();
+    });
+}
+
+// ============================================================================
+// Floating Draggable 1440p DASH Quality Pill
+// ============================================================================
+@interface InstagramDash1440pPill : UIView
+@property (nonatomic, strong) UIVisualEffectView *blurView;
+@property (nonatomic, strong) UIView *statusDot;
+@property (nonatomic, strong) UILabel *titleLabel;
+- (void)updateAppearance;
+@end
+
+@implementation InstagramDash1440pPill
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor colorWithRed:(18.0f/255.0f) green:(18.0f/255.0f) blue:(18.0f/255.0f) alpha:0.88f];
+        self.layer.cornerRadius = 10.0f;
+        self.layer.borderWidth = 1.0f;
+        self.clipsToBounds = YES;
+
+        _blurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+        _blurView.frame = self.bounds;
+        _blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _blurView.userInteractionEnabled = NO;
+        [self addSubview:_blurView];
+
+        _statusDot = [[UIView alloc] initWithFrame:CGRectMake(8.0f, 7.5f, 5.0f, 5.0f)];
+        _statusDot.layer.cornerRadius = 2.5f;
+        _statusDot.layer.masksToBounds = YES;
+        _statusDot.userInteractionEnabled = NO;
+        [self addSubview:_statusDot];
+
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(17.0f, 0.0f, frame.size.width - 23.0f, 20.0f)];
+        _titleLabel.font = [UIFont systemFontOfSize:9.5f weight:UIFontWeightBold];
+        _titleLabel.textColor = [UIColor whiteColor];
+        _titleLabel.textAlignment = NSTextAlignmentLeft;
+        _titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        _titleLabel.userInteractionEnabled = NO;
+        [self addSubview:_titleLabel];
+
+        [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)]];
+        [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)]];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onDashStateChanged:)
+                                                     name:kInstagramDash1440pStateDidChangeNotification
+                                                   object:nil];
+        [self updateAppearance];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)handleTap:(UITapGestureRecognizer *)gesture {
+    InstagramDash1440p_CycleMode();
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    [self updateAppearance];
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)pan {
+    UIView *superview = self.superview;
+    if (!superview) return;
+    CGPoint t = [pan translationInView:superview];
+    self.center = ClampCenter(CGPointMake(self.center.x + t.x, self.center.y + t.y),
+                              self.bounds.size, superview.bounds, UIEdgeInsetsMake(30, 6, 30, 6));
+    [pan setTranslation:CGPointZero inView:superview];
+}
+
+- (void)onDashStateChanged:(NSNotification *)note {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf updateAppearance];
+    });
+}
+
+- (void)updateAppearance {
+    InstagramDash1440pMode mode = InstagramDash1440p_GetMode();
+    NSString *quality = InstagramDash1440p_GetCurrentQuality() ?: @"1440p";
+    NSString *repId = InstagramDash1440p_GetCurrentRepresentationId() ?: @"ready";
+    BOOL is1440 = InstagramDash1440p_IsActual1440p();
+
+    NSString *text = nil;
+    if (mode == InstagramDash1440pMode_Disabled) {
+        text = [NSString stringWithFormat:@"[OFF] Stock (%@)", quality];
+        self.layer.borderColor = [UIColor colorWithWhite:0.6f alpha:0.45f].CGColor;
+        self.statusDot.backgroundColor = [UIColor colorWithWhite:0.6f alpha:0.8f];
+        self.titleLabel.textColor = [UIColor colorWithWhite:0.75f alpha:1.0f];
+    } else if (mode == InstagramDash1440pMode_CellularSpoof1080p) {
+        text = [NSString stringWithFormat:@"[CELL 1080p] %@: %@", quality, repId];
+        self.layer.borderColor = [UIColor colorWithRed:1.0f green:(170.0f/255.0f) blue:0.0f alpha:0.90f].CGColor;
+        self.statusDot.backgroundColor = [UIColor colorWithRed:1.0f green:(170.0f/255.0f) blue:0.0f alpha:1.0f];
+        self.titleLabel.textColor = [UIColor whiteColor];
+    } else if (mode == InstagramDash1440pMode_CellularLowStart) {
+        text = [NSString stringWithFormat:@"[CELL LOW] %@: %@", quality, repId];
+        self.layer.borderColor = [UIColor colorWithRed:(167.0f/255.0f) green:(139.0f/255.0f) blue:(250.0f/255.0f) alpha:0.90f].CGColor;
+        self.statusDot.backgroundColor = [UIColor colorWithRed:(167.0f/255.0f) green:(139.0f/255.0f) blue:(250.0f/255.0f) alpha:1.0f];
+        self.titleLabel.textColor = [UIColor whiteColor];
+    } else {
+        text = [NSString stringWithFormat:@"[MAX] %@: %@", quality, repId];
+        if (is1440) {
+            self.layer.borderColor = [UIColor colorWithRed:0.0f green:(229.0f/255.0f) blue:1.0f alpha:0.90f].CGColor;
+            self.statusDot.backgroundColor = [UIColor colorWithRed:0.0f green:(229.0f/255.0f) blue:1.0f alpha:1.0f];
+        } else {
+            self.layer.borderColor = [UIColor colorWithRed:(29.0f/255.0f) green:(185.0f/255.0f) blue:(84.0f/255.0f) alpha:0.85f].CGColor;
+            self.statusDot.backgroundColor = ACCENT_COLOR;
+        }
+        self.titleLabel.textColor = [UIColor whiteColor];
+    }
+    self.titleLabel.text = text;
+
+    CGSize fit = [self.titleLabel sizeThatFits:CGSizeMake(360.0f, 20.0f)];
+    CGFloat targetWidth = MAX(130.0f, MIN(360.0f, fit.width + 26.0f));
+    CGFloat superW = (self.superview && self.superview.bounds.size.width > 100.0f)
+        ? self.superview.bounds.size.width
+        : [UIScreen mainScreen].bounds.size.width;
+    targetWidth = MIN(targetWidth, MAX(130.0f, superW - 18.0f));
+
+    CGRect f = self.frame;
+    f.size.width = targetWidth;
+    f.size.height = 20.0f;
+    CGFloat maxX = MAX(6.0f, superW - f.size.width - 12.0f);
+    if (f.origin.x > maxX || f.origin.x < 6.0f) f.origin.x = maxX;
+    self.frame = f;
+    self.titleLabel.frame = CGRectMake(17.0f, 0.0f, targetWidth - 23.0f, 20.0f);
+}
+
+@end
+
+// ============================================================================
+// Real-Time System & Hardware Performance Telemetry Badge (2-Second Polling)
+// ============================================================================
+typedef struct {
+    uint64_t wifiInBytes, wifiOutBytes, cellInBytes, cellOutBytes;
+} PerfNetStats;
+
+@interface InstagramPerfHUDPill : UIView
+@property (nonatomic, strong) UIVisualEffectView *blurView;
+@property (nonatomic, strong) UIView *statusDot;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) NSTimer *pollTimer;
+@property (nonatomic, assign) PerfNetStats lastNetStats;
+@property (nonatomic, assign) NSTimeInterval lastPollTimestamp;
+@property (nonatomic, assign) BOOL isDimmed;
+- (void)startPolling;
+- (void)stopPolling;
+- (void)refreshMetrics;
+@end
+
+@implementation InstagramPerfHUDPill
+
+static float QueryCurrentProcessCPU(void) {
+    thread_array_t threadList = NULL;
+    mach_msg_type_number_t threadCount = 0;
+    if (task_threads(mach_task_self(), &threadList, &threadCount) != KERN_SUCCESS) return 0.0f;
+    float totalCpu = 0.0f;
+    for (mach_msg_type_number_t i = 0; i < threadCount; i++) {
+        thread_info_data_t thInfo;
+        mach_msg_type_number_t infoCount = THREAD_INFO_MAX;
+        if (thread_info(threadList[i], THREAD_BASIC_INFO, (thread_info_t)thInfo, &infoCount) == KERN_SUCCESS) {
+            thread_basic_info_t basicInfo = (thread_basic_info_t)thInfo;
+            if (!(basicInfo->flags & TH_FLAGS_IDLE)) totalCpu += (basicInfo->cpu_usage / (float)TH_USAGE_SCALE) * 100.0f;
+        }
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threadList, threadCount * sizeof(thread_t));
+    return totalCpu;
+}
+
+static float ExtractGPUValueFromDict(CFDictionaryRef dict) {
+    if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID()) return -1.0f;
+    const CFStringRef keys[] = {
+        CFSTR("Device Utilization %"), CFSTR("GPU Core Utilization"), CFSTR("Renderer Utilization %"),
+        CFSTR("Tiler Utilization %"), CFSTR("Device Utilization"), CFSTR("gpu-core-utilization"), CFSTR("device-utilization")
+    };
+    for (size_t k = 0; k < sizeof(keys)/sizeof(keys[0]); k++) {
+        CFTypeRef num = CFDictionaryGetValue(dict, keys[k]);
+        if (num && CFGetTypeID(num) == CFNumberGetTypeID()) {
+            float val = 0.0f;
+            if (CFNumberGetValue((CFNumberRef)num, kCFNumberFloatType, &val) && val >= 0.0f) return val;
+        }
+    }
+    return -1.0f;
+}
+
+static float QueryCurrentGPU(void) {
+    typedef void* io_iterator_t;
+    typedef void* io_registry_entry_t;
+    typedef CFMutableDictionaryRef (*IOServiceMatchingFunc)(const char *);
+    typedef kern_return_t (*IOServiceGetMatchingServicesFunc)(mach_port_t, CFDictionaryRef, io_iterator_t *);
+    typedef io_registry_entry_t (*IOIteratorNextFunc)(io_iterator_t);
+    typedef kern_return_t (*IORegistryEntryCreateCFPropertiesFunc)(io_registry_entry_t, CFMutableDictionaryRef *, CFAllocatorRef, uint32_t);
+    typedef kern_return_t (*IOObjectReleaseFunc)(void *);
+
+    static IOServiceMatchingFunc s_match = NULL;
+    static IOServiceGetMatchingServicesFunc s_get = NULL;
+    static IOIteratorNextFunc s_next = NULL;
+    static IORegistryEntryCreateCFPropertiesFunc s_props = NULL;
+    static IOObjectReleaseFunc s_release = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_GLOBAL);
+        void *h = iokit ? iokit : RTLD_DEFAULT;
+        s_match = (IOServiceMatchingFunc)dlsym(h, "IOServiceMatching");
+        s_get = (IOServiceGetMatchingServicesFunc)dlsym(h, "IOServiceGetMatchingServices");
+        s_next = (IOIteratorNextFunc)dlsym(h, "IOIteratorNext");
+        s_props = (IORegistryEntryCreateCFPropertiesFunc)dlsym(h, "IORegistryEntryCreateCFProperties");
+        s_release = (IOObjectReleaseFunc)dlsym(h, "IOObjectRelease");
+    });
+    if (!s_match || !s_get || !s_next || !s_props || !s_release) return -1.0f;
+
+    const char *names[] = { "AGXAccelerator", "IOGPU", "IOAccelerator", "AppleARMGPU", "IOAcceleratorES" };
+    for (size_t s = 0; s < sizeof(names)/sizeof(names[0]); s++) {
+        CFMutableDictionaryRef matchDict = s_match(names[s]);
+        if (!matchDict) continue;
+        io_iterator_t iterator = 0;
+        if (s_get(0, matchDict, &iterator) != KERN_SUCCESS || !iterator) continue;
+        float gpuUsage = -1.0f;
+        io_registry_entry_t entry = 0;
+        while ((entry = s_next(iterator)) != 0) {
+            CFMutableDictionaryRef props = NULL;
+            if (s_props(entry, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+                CFDictionaryRef perfStats = (CFDictionaryRef)CFDictionaryGetValue(props, CFSTR("PerformanceStatistics"));
+                float val = ExtractGPUValueFromDict(perfStats);
+                if (val < 0.0f) val = ExtractGPUValueFromDict(props);
+                CFRelease(props);
+                if (val >= 0.0f) { gpuUsage = val; s_release(entry); break; }
+            }
+            s_release(entry);
+        }
+        s_release(iterator);
+        if (gpuUsage >= 0.0f) return gpuUsage;
+    }
+    return -1.0f;
+}
+
+static PerfNetStats QueryCurrentNetStats(void) {
+    PerfNetStats stats = {0, 0, 0, 0};
+    struct ifaddrs *interfaces = NULL;
+    if (InstagramWifiSpoofer_GetRawIfAddrs(&interfaces) == 0 && interfaces) {
+        for (struct ifaddrs *ifa = interfaces; ifa; ifa = ifa->ifa_next) {
+            if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_LINK) {
+                struct if_data *ifData = (struct if_data *)ifa->ifa_data;
+                if (ifData) {
+                    if (strncmp(ifa->ifa_name, "en", 2) == 0) {
+                        stats.wifiInBytes += ifData->ifi_ibytes;
+                        stats.wifiOutBytes += ifData->ifi_obytes;
+                    } else if (strncmp(ifa->ifa_name, "pdp_ip", 6) == 0) {
+                        stats.cellInBytes += ifData->ifi_ibytes;
+                        stats.cellOutBytes += ifData->ifi_obytes;
+                    }
+                }
+            }
+        }
+        freeifaddrs(interfaces);
+    }
+    return stats;
+}
+
+static NSString *FormatDataRate(double bytesPerSec) {
+    if (bytesPerSec >= 1024.0 * 1024.0) return [NSString stringWithFormat:@"%.1fM/s", bytesPerSec / (1024.0 * 1024.0)];
+    if (bytesPerSec >= 1024.0) return [NSString stringWithFormat:@"%.0fK/s", bytesPerSec / 1024.0];
+    return [NSString stringWithFormat:@"%.0fB/s", bytesPerSec];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _lastPollTimestamp = [NSDate timeIntervalSinceReferenceDate];
+        _lastNetStats = QueryCurrentNetStats();
+
+        self.backgroundColor = [UIColor colorWithRed:(18.0f/255.0f) green:(18.0f/255.0f) blue:(18.0f/255.0f) alpha:0.88f];
+        self.layer.cornerRadius = 10.0f;
+        self.layer.borderWidth = 1.0f;
+        self.layer.borderColor = [UIColor colorWithRed:(155.0f/255.0f) green:(130.0f/255.0f) blue:1.0f alpha:0.85f].CGColor;
+        self.clipsToBounds = YES;
+
+        _blurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+        _blurView.frame = self.bounds;
+        _blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _blurView.userInteractionEnabled = NO;
+        [self addSubview:_blurView];
+
+        _statusDot = [[UIView alloc] initWithFrame:CGRectMake(8.0f, 7.5f, 5.0f, 5.0f)];
+        _statusDot.layer.cornerRadius = 2.5f;
+        _statusDot.layer.masksToBounds = YES;
+        _statusDot.backgroundColor = [UIColor colorWithRed:(170.0f/255.0f) green:(140.0f/255.0f) blue:1.0f alpha:1.0f];
+        _statusDot.userInteractionEnabled = NO;
+        [self addSubview:_statusDot];
+
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(17.0f, 0.0f, frame.size.width - 23.0f, 20.0f)];
+        _titleLabel.font = [UIFont systemFontOfSize:9.0f weight:UIFontWeightBold];
+        _titleLabel.textColor = [UIColor whiteColor];
+        _titleLabel.textAlignment = NSTextAlignmentLeft;
+        _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _titleLabel.text = @"CPU: -- | GPU: -- | Net: --/s";
+        _titleLabel.userInteractionEnabled = NO;
+        [self addSubview:_titleLabel];
+
+        [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)]];
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
+        lp.minimumPressDuration = 1.0;
+        [self addGestureRecognizer:lp];
+        [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)]];
+    }
+    return self;
+}
+
+- (void)startPolling {
+    if (_pollTimer) return;
+    __weak typeof(self) weakSelf = self;
+    _pollTimer = [NSTimer timerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        [weakSelf refreshMetrics];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_pollTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)stopPolling {
+    [_pollTimer invalidate];
+    _pollTimer = nil;
+}
+
+- (void)dealloc {
+    [self stopPolling];
+}
+
+- (void)refreshMetrics {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval elapsed = now - self.lastPollTimestamp;
+    if (elapsed <= 0.0) elapsed = 2.0;
+    PerfNetStats prevStats = self.lastNetStats;
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        float cpu = QueryCurrentProcessCPU();
+        float gpu = QueryCurrentGPU();
+        PerfNetStats currentNet = QueryCurrentNetStats();
+
+        uint64_t deltaWifi = (currentNet.wifiInBytes + currentNet.wifiOutBytes) - (prevStats.wifiInBytes + prevStats.wifiOutBytes);
+        uint64_t deltaCell = (currentNet.cellInBytes + currentNet.cellOutBytes) - (prevStats.cellInBytes + prevStats.cellOutBytes);
+        NSString *netText = [NSString stringWithFormat:@"Net: %@", FormatDataRate(MAX((double)deltaWifi / elapsed, (double)deltaCell / elapsed))];
+        NSString *displayText = (gpu >= 0.0f)
+            ? [NSString stringWithFormat:@"CPU: %.0f%% | GPU: %.0f%% | %@", cpu, gpu, netText]
+            : [NSString stringWithFormat:@"CPU: %.0f%% | GPU: -- | %@", cpu, netText];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.lastNetStats = currentNet;
+            strongSelf.lastPollTimestamp = now;
+            strongSelf.titleLabel.text = displayText;
+
+            CGSize fit = [strongSelf.titleLabel sizeThatFits:CGSizeMake(360.0f, 20.0f)];
+            CGFloat targetWidth = MAX(110.0f, MIN(360.0f, fit.width + 26.0f));
+            CGRect f = strongSelf.frame;
+            f.size.width = targetWidth;
+            f.size.height = 20.0f;
+            strongSelf.frame = f;
+            strongSelf.titleLabel.frame = CGRectMake(17.0f, 0.0f, targetWidth - 23.0f, 20.0f);
+        });
+    });
+}
+
+- (void)handleTap:(UITapGestureRecognizer *)gesture {
+    if (self.isDimmed) {
+        [UIView animateWithDuration:0.25 animations:^{ self.alpha = 1.0f; }];
+        self.isDimmed = NO;
+        return;
+    }
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    [self refreshMetrics];
+}
+
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        self.isDimmed = !self.isDimmed;
+        [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+        [UIView animateWithDuration:0.25 animations:^{ self.alpha = self.isDimmed ? 0.25f : 1.0f; }];
+    }
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)pan {
+    UIView *superview = self.superview;
+    if (!superview) return;
+    CGPoint t = [pan translationInView:superview];
+    self.center = ClampCenter(CGPointMake(self.center.x + t.x, self.center.y + t.y),
+                              self.bounds.size, superview.bounds, UIEdgeInsetsMake(30, 6, 30, 6));
+    [pan setTranslation:CGPointZero inView:superview];
+}
+
+@end
+
+@interface IGRevScrollView : UIScrollView
+@end
+
+@implementation IGRevScrollView
+- (BOOL)touchesShouldCancelInContentView:(UIView *)view {
+    if ([view isKindOfClass:UIControl.class] || [view isKindOfClass:IGRevEQStrip.class]) return NO;
+    return [super touchesShouldCancelInContentView:view];
+}
+@end
+
+// ============================================================================
 // Reverb & Pitch panel
 // ============================================================================
 @interface IGRevHUDView : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIVisualEffectView *blurView;
 @property (nonatomic, strong) UIView *contentContainer;
+@property (nonatomic, strong) IGRevScrollView *controlsScroll;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIButton *closeBtn;
 @property (nonatomic, strong) UISwitch *enableSwitch;
@@ -290,6 +842,18 @@ static UIViewController *AppTopViewController(void) {
 @property (nonatomic, strong) UILabel *roomValLabel;
 @property (nonatomic, strong) UISlider *roomSlider;
 
+@property (nonatomic, strong) UILabel *distTitleLabel;
+@property (nonatomic, strong) UIButton *distMinusBtn;
+@property (nonatomic, strong) UIButton *distPlusBtn;
+@property (nonatomic, strong) UILabel *distValLabel;
+@property (nonatomic, strong) UISlider *distSlider;
+
+@property (nonatomic, strong) UILabel *preampTitleLabel;
+@property (nonatomic, strong) UIButton *preampMinusBtn;
+@property (nonatomic, strong) UIButton *preampPlusBtn;
+@property (nonatomic, strong) UILabel *preampValLabel;
+@property (nonatomic, strong) UISlider *preampSlider;
+
 @property (nonatomic, strong) UILabel *eqTitleLabel;
 @property (nonatomic, strong) UIButton *flatBtn;
 @property (nonatomic, strong) IGRevEQStrip *eqStrip;
@@ -309,25 +873,36 @@ static UIViewController *AppTopViewController(void) {
 @property (nonatomic, strong) UILabel *presetTitleLabel;
 @property (nonatomic, strong) UISegmentedControl *presetControl;
 
+@property (nonatomic, strong) UIButton *irToggleBtn;
+@property (nonatomic, strong) UIButton *irImportBtn;
+@property (nonatomic, strong) UIButton *irClearBtn;
+@property (nonatomic, strong) UILabel *irStatusLabel;
+
+@property (nonatomic, strong) UIButton *modeBtn;
 @property (nonatomic, strong) UIButton *resetBtn;
+@property (nonatomic, strong) UIButton *cleanCacheBtn;
+@property (nonatomic, strong) UIButton *badgesBtn;
+@property (nonatomic, strong) UIButton *storiesBtn;
 @property (nonatomic, copy) void (^closeHandler)(void);
 @property (nonatomic, copy) void (^enabledChanged)(void);
+@property (nonatomic, copy) void (^importIRHandler)(void);
 
 + (CGFloat)preferredHeight;
 - (void)refreshValues;
+- (void)refreshIRStatus;
 @end
 
 @implementation IGRevHUDView
 
 static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlockGap = 4.0f, kStripH = 22.0f,
-                     kPresetH = 18.0f, kResetH = 20.0f;
+                     kPresetH = 18.0f, kIRH = 20.0f, kIRStatusH = 12.0f, kResetH = 20.0f;
 
 - (UILabel *)rowLabel:(NSString *)text {
     UILabel *l = [[UILabel alloc] init];
     l.text = text;
     l.font = [UIFont systemFontOfSize:9.0f weight:UIFontWeightMedium];
     l.textColor = [UIColor whiteColor];
-    [_contentContainer addSubview:l];
+    [_controlsScroll addSubview:l];
     return l;
 }
 
@@ -338,7 +913,7 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     l.textColor = [UIColor colorWithWhite:0.85f alpha:1.0f];
     l.adjustsFontSizeToFitWidth = YES;
     l.minimumScaleFactor = 0.75f;
-    [_contentContainer addSubview:l];
+    [_controlsScroll addSubview:l];
     return l;
 }
 
@@ -346,7 +921,23 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     UIButton *b = CreateTinyStepButton(title);
     b.accessibilityLabel = axLabel;
     [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    [_contentContainer addSubview:b];
+    [_controlsScroll addSubview:b];
+    return b;
+}
+
+- (UIButton *)actionButton:(NSString *)title action:(SEL)action label:(NSString *)axLabel {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    if (title) [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithWhite:0.75f alpha:1.0f] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightMedium];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.titleLabel.minimumScaleFactor = 0.55f;
+    b.titleLabel.lineBreakMode = NSLineBreakByClipping;
+    b.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.07f];
+    b.layer.cornerRadius = 4.5f;
+    b.accessibilityLabel = axLabel;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [_controlsScroll addSubview:b];
     return b;
 }
 
@@ -359,7 +950,7 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     [s setThumbImage:thumb forState:UIControlStateNormal];
     [s setThumbImage:thumb forState:UIControlStateHighlighted];
     [s addTarget:self action:action forControlEvents:UIControlEventValueChanged];
-    [_contentContainer addSubview:s];
+    [_controlsScroll addSubview:s];
     return s;
 }
 
@@ -411,6 +1002,13 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
         _separator.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.12f];
         [_contentContainer addSubview:_separator];
 
+        _controlsScroll = [[IGRevScrollView alloc] init];
+        _controlsScroll.backgroundColor = [UIColor clearColor];
+        _controlsScroll.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+        _controlsScroll.delaysContentTouches = NO;
+        _controlsScroll.alwaysBounceVertical = NO;
+        [_contentContainer addSubview:_controlsScroll];
+
         UIImage *thumb = CreateCompactThumb(10.0f);
 
         // Pitch: -4.0 ... +4.0 semitones in 0.2 steps
@@ -420,21 +1018,35 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
         _pitchValLabel = [self valueLabel];
         _pitchSlider = [self sliderFrom:-4.0f to:4.0f action:@selector(pitchChanged:) thumb:thumb label:@"Pitch"];
 
-        // Reverb mix: 0 ... 100% wet in 8% steps (dry = 100% - wet)
-        _mixTitleLabel = [self rowLabel:@"Reverb"];
-        _mixMinusBtn = [self stepButton:@"-" action:@selector(mixMinusTapped) label:@"Less reverb"];
-        _mixPlusBtn = [self stepButton:@"+" action:@selector(mixPlusTapped) label:@"More reverb"];
+        // Mix: 0 ... 100% equal-power
+        _mixTitleLabel = [self rowLabel:@"Mix"];
+        _mixMinusBtn = [self stepButton:@"-" action:@selector(mixMinusTapped) label:@"Less mix"];
+        _mixPlusBtn = [self stepButton:@"+" action:@selector(mixPlusTapped) label:@"More mix"];
         _mixValLabel = [self valueLabel];
-        _mixSlider = [self sliderFrom:0.0f to:1.0f action:@selector(mixChanged:) thumb:thumb label:@"Reverb mix"];
+        _mixSlider = [self sliderFrom:0.0f to:1.0f action:@selector(mixChanged:) thumb:thumb label:@"Mix"];
 
-        // Room size: 0.10 ... 0.98 in 0.08 steps
-        _roomTitleLabel = [self rowLabel:@"Room"];
-        _roomMinusBtn = [self stepButton:@"-" action:@selector(roomMinusTapped) label:@"Smaller room"];
-        _roomPlusBtn = [self stepButton:@"+" action:@selector(roomPlusTapped) label:@"Bigger room"];
+        // Space: 0.3 ... 8.0 s (Geode / FabFilter Pro-R Space)
+        _roomTitleLabel = [self rowLabel:@"Space"];
+        _roomMinusBtn = [self stepButton:@"-" action:@selector(roomMinusTapped) label:@"Smaller space"];
+        _roomPlusBtn = [self stepButton:@"+" action:@selector(roomPlusTapped) label:@"Larger space"];
         _roomValLabel = [self valueLabel];
-        _roomSlider = [self sliderFrom:0.1f to:0.98f action:@selector(roomChanged:) thumb:thumb label:@"Room size"];
+        _roomSlider = [self sliderFrom:0.3f to:8.0f action:@selector(roomChanged:) thumb:thumb label:@"Space"];
 
-        // EQ: strip picks the band; Freq moves it 1/12 octave per tap (between its neighbours), Gain 1 dB per tap
+        // Decay rate: 25 ... 400% (Geode / FabFilter Pro-R Decay Rate)
+        _distTitleLabel = [self rowLabel:@"Decay"];
+        _distMinusBtn = [self stepButton:@"-" action:@selector(distMinusTapped) label:@"Shorter decay"];
+        _distPlusBtn = [self stepButton:@"+" action:@selector(distPlusTapped) label:@"Longer decay"];
+        _distValLabel = [self valueLabel];
+        _distSlider = [self sliderFrom:25.0f to:400.0f action:@selector(distChanged:) thumb:thumb label:@"Decay rate"];
+
+        // Preamp: -12 ... +12 dB in 0.5 dB steps
+        _preampTitleLabel = [self rowLabel:@"Preamp"];
+        _preampMinusBtn = [self stepButton:@"-" action:@selector(preampMinusTapped) label:@"Lower preamp"];
+        _preampPlusBtn = [self stepButton:@"+" action:@selector(preampPlusTapped) label:@"Raise preamp"];
+        _preampValLabel = [self valueLabel];
+        _preampSlider = [self sliderFrom:-12.0f to:12.0f action:@selector(preampChanged:) thumb:thumb label:@"Preamp"];
+
+        // EQ: strip picks the band; Freq moves it 1/12 octave per tap, Gain 1 dB per tap
         _eqTitleLabel = [self rowLabel:@"EQ"];
         _flatBtn = [self stepButton:@"Flat" action:@selector(flatTapped) label:@"Flat EQ"];
         _eqStrip = [[IGRevEQStrip alloc] init];
@@ -442,14 +1054,14 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
         _eqStrip.bandPicked = ^(NSInteger band) {
             [weakSelf showBand];
         };
-        [_contentContainer addSubview:_eqStrip];
+        [_controlsScroll addSubview:_eqStrip];
 
         _freqTitleLabel = [self rowLabel:@"Freq"];
         _freqMinusBtn = [self stepButton:@"-" action:@selector(freqMinusTapped) label:@"Lower frequency"];
         _freqPlusBtn = [self stepButton:@"+" action:@selector(freqPlusTapped) label:@"Higher frequency"];
         _freqValLabel = [self valueLabel];
         _freqSlider = [self sliderFrom:log2f(20.0f) to:log2f(18000.0f) action:@selector(freqChanged:) thumb:thumb label:@"Band frequency"];
-        _freqSlider.minimumTrackTintColor = [UIColor colorWithWhite:1.0f alpha:0.35f];  // a position, not an amount
+        _freqSlider.minimumTrackTintColor = [UIColor colorWithWhite:1.0f alpha:0.35f];
 
         _gainTitleLabel = [self rowLabel:@"Gain"];
         _gainMinusBtn = [self stepButton:@"-" action:@selector(gainMinusTapped) label:@"Cut band"];
@@ -457,7 +1069,7 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
         _gainValLabel = [self valueLabel];
         _gainSlider = [self sliderFrom:-12.0f to:12.0f action:@selector(gainChanged:) thumb:thumb label:@"Band gain"];
 
-        // EQ presets: each keeps the band frequencies and gains; EQ changes are saved into the selected one
+        // EQ presets
         _presetTitleLabel = [self rowLabel:@"Preset"];
         _presetControl = [[UISegmentedControl alloc] initWithItems:@[@"1", @"2", @"3"]];
         _presetControl.accessibilityLabel = @"EQ preset";
@@ -469,17 +1081,54 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
         [_presetControl setTitleTextAttributes:@{NSFontAttributeName: segFont, NSForegroundColorAttributeName: UIColor.whiteColor}
                                       forState:UIControlStateSelected];
         [_presetControl addTarget:self action:@selector(presetChanged:) forControlEvents:UIControlEventValueChanged];
-        [_contentContainer addSubview:_presetControl];
+        [_controlsScroll addSubview:_presetControl];
 
-        _resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        [_resetBtn setTitle:@"Reset" forState:UIControlStateNormal];
-        _resetBtn.accessibilityHint = @"Pitch, reverb and room to defaults, processing on, EQ preset 1";
-        [_resetBtn setTitleColor:[UIColor colorWithWhite:0.75f alpha:1.0f] forState:UIControlStateNormal];
-        _resetBtn.titleLabel.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightMedium];
-        _resetBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.07f];
-        _resetBtn.layer.cornerRadius = 4.5f;
-        [_resetBtn addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
-        [_contentContainer addSubview:_resetBtn];
+        _irToggleBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        _irToggleBtn.titleLabel.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightBold];
+        _irToggleBtn.layer.cornerRadius = 4.0f;
+        _irToggleBtn.accessibilityLabel = @"Impulse response enabled";
+        [_irToggleBtn addTarget:self action:@selector(irToggleTapped) forControlEvents:UIControlEventTouchUpInside];
+        [_controlsScroll addSubview:_irToggleBtn];
+
+        _irImportBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        _irImportBtn.titleLabel.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightMedium];
+        _irImportBtn.titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        [_irImportBtn setTitleColor:[UIColor colorWithWhite:0.90f alpha:1.0f] forState:UIControlStateNormal];
+        _irImportBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.08f];
+        _irImportBtn.layer.cornerRadius = 4.0f;
+        _irImportBtn.accessibilityLabel = @"Import IRS impulse response";
+        [_irImportBtn addTarget:self action:@selector(irImportTapped) forControlEvents:UIControlEventTouchUpInside];
+        [_controlsScroll addSubview:_irImportBtn];
+
+        _irClearBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_irClearBtn setTitle:@"✕" forState:UIControlStateNormal];
+        [_irClearBtn setTitleColor:[UIColor colorWithWhite:0.80f alpha:1.0f] forState:UIControlStateNormal];
+        _irClearBtn.titleLabel.font = [UIFont systemFontOfSize:9.0f weight:UIFontWeightSemibold];
+        _irClearBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.08f];
+        _irClearBtn.layer.cornerRadius = 4.0f;
+        _irClearBtn.accessibilityLabel = @"Clear impulse response";
+        [_irClearBtn addTarget:self action:@selector(irClearTapped) forControlEvents:UIControlEventTouchUpInside];
+        [_controlsScroll addSubview:_irClearBtn];
+
+        _irStatusLabel = [[UILabel alloc] init];
+        _irStatusLabel.font = [UIFont monospacedDigitSystemFontOfSize:7.5f weight:UIFontWeightRegular];
+        _irStatusLabel.textColor = [UIColor colorWithWhite:0.75f alpha:1.0f];
+        _irStatusLabel.adjustsFontSizeToFitWidth = YES;
+        _irStatusLabel.minimumScaleFactor = 0.65f;
+        _irStatusLabel.textAlignment = NSTextAlignmentLeft;
+        [_controlsScroll addSubview:_irStatusLabel];
+
+        _modeBtn = [self actionButton:nil action:@selector(modeTapped) label:@"Video quality mode"];
+        _resetBtn = [self actionButton:@"Reset" action:@selector(resetTapped) label:@"Reset"];
+        _resetBtn.accessibilityHint = @"Pitch, mix, space, decay and preamp to defaults, processing on, EQ preset 1";
+        _cleanCacheBtn = [self actionButton:@"Clean" action:@selector(cleanCacheTapped) label:@"Clean cache"];
+        _badgesBtn = [self actionButton:nil action:@selector(badgesTapped) label:@"Toggle badges"];
+        _storiesBtn = [self actionButton:nil action:@selector(storiesTapped) label:@"Stories quality"];
+
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onDashStateChanged:)
+                                                     name:kInstagramDash1440pStateDidChangeNotification
+                                                   object:nil];
 
         UIPanGestureRecognizer *hudPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         hudPan.delegate = self;
@@ -490,8 +1139,11 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     return self;
 }
 
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
-    // Panel drag only from empty areas: never from a control (sliders, segments) or the EQ strip (it has its own slide)
     for (UIView *v = touch.view; v && v != self; v = v.superview)
         if ([v isKindOfClass:UIControl.class] || v == _eqStrip) return NO;
     return YES;
@@ -516,18 +1168,23 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     CGFloat pad = 8.0f;
     CGFloat w = self.bounds.size.width - pad * 2.0f;
     CGFloat hudWidth = self.bounds.size.width;
-    __block CGFloat y = 7.0f;  // advanced by the layRows block below
-    CGFloat headerH = 20.0f, centerX = hudWidth / 2.0f;
+    CGFloat headerY = 7.0f, headerH = 20.0f, centerX = hudWidth / 2.0f;
 
-    _closeBtn.frame = CGRectMake(centerX - 10.0f, y, 20.0f, headerH);
-    _titleLabel.frame = CGRectMake(pad, y, (centerX - 12.0f) - pad, headerH);
-    _enableSwitch.center = CGPointMake(hudWidth - pad - 18.0f, y + headerH / 2.0f);
-    y += headerH + 3.0f;
-    _separator.frame = CGRectMake(pad, y, w, 0.5f);
-    y += 4.5f;
+    _closeBtn.frame = CGRectMake(centerX - 10.0f, headerY, 20.0f, headerH);
+    _titleLabel.frame = CGRectMake(pad, headerY, (centerX - 12.0f) - pad, headerH);
+    _enableSwitch.center = CGPointMake(hudWidth - pad - 18.0f, headerY + headerH / 2.0f);
+    _separator.frame = CGRectMake(pad, headerY + headerH + 3.0f, w, 0.5f);
 
+    const CGFloat kHeaderH = 7.0f + 20.0f + 3.0f + 4.5f;
+    _controlsScroll.frame = CGRectMake(0.0f, kHeaderH, hudWidth, MAX(0.0f, self.bounds.size.height - kHeaderH));
+    CGFloat contentH = [IGRevHUDView preferredHeight] - kHeaderH;
+    _controlsScroll.contentSize = CGSizeMake(hudWidth, contentH);
+    _controlsScroll.scrollEnabled = (self.bounds.size.height + 0.5f < [IGRevHUDView preferredHeight]);
+    _controlsScroll.showsVerticalScrollIndicator = _controlsScroll.scrollEnabled;
+
+    __block CGFloat y = 0.0f;
     CGFloat rowH = kRowH, sliderH = kSliderH, rowSpacing = kRowSpacing, blockGap = kBlockGap;
-    CGFloat labelW = 32.0f, btnW = 14.0f, btnH = 13.0f, btnGap = 2.5f;
+    CGFloat labelW = 38.0f, btnW = 14.0f, btnH = 13.0f, btnGap = 2.5f;
     CGFloat minusX = pad + labelW + 1.0f, plusX = minusX + btnW + btnGap, valX = plusX + btnW + 3.0f;
     CGFloat valW = (pad + w) - valX;
 
@@ -546,6 +1203,8 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
         @[_pitchTitleLabel, _pitchMinusBtn, _pitchPlusBtn, _pitchValLabel, _pitchSlider],
         @[_mixTitleLabel, _mixMinusBtn, _mixPlusBtn, _mixValLabel, _mixSlider],
         @[_roomTitleLabel, _roomMinusBtn, _roomPlusBtn, _roomValLabel, _roomSlider],
+        @[_distTitleLabel, _distMinusBtn, _distPlusBtn, _distValLabel, _distSlider],
+        @[_preampTitleLabel, _preampMinusBtn, _preampPlusBtn, _preampValLabel, _preampSlider],
     ]);
 
     _eqTitleLabel.frame = CGRectMake(pad, y, labelW, rowH);
@@ -562,13 +1221,28 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     _presetTitleLabel.frame = CGRectMake(pad, y, labelW, kPresetH);
     _presetControl.frame = CGRectMake(pad + labelW + 1.0f, y, w - labelW - 1.0f, kPresetH);
     y += kPresetH + 4.0f;
-    _resetBtn.frame = CGRectMake(pad, y, w, kResetH);
+
+    CGFloat irToggleW = 40.0f, irClearW = 20.0f, irGap = 3.0f;
+    _irToggleBtn.frame = CGRectMake(pad, y, irToggleW, kIRH);
+    _irClearBtn.frame = CGRectMake(pad + w - irClearW, y, irClearW, kIRH);
+    _irImportBtn.frame = CGRectMake(pad + irToggleW + irGap, y, w - irToggleW - irClearW - irGap * 2.0f, kIRH);
+    y += kIRH + 2.0f;
+    _irStatusLabel.frame = CGRectMake(pad, y, w, kIRStatusH);
+    y += kIRStatusH + 3.0f;
+
+    CGFloat actionBtnGap = 3.0f;
+    CGFloat qBtnW = (w - actionBtnGap * 4.0f) / 5.0f;
+    _modeBtn.frame = CGRectMake(pad, y, qBtnW, kResetH);
+    _resetBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap), y, qBtnW, kResetH);
+    _cleanCacheBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 2.0f, y, qBtnW, kResetH);
+    _badgesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 3.0f, y, qBtnW, kResetH);
+    _storiesBtn.frame = CGRectMake(pad + (qBtnW + actionBtnGap) * 4.0f, y, qBtnW, kResetH);
 }
 
-// Same metrics as layoutSubviews: header, 5 slider rows (pitch, reverb, room, freq, gain), EQ label + strip, presets, reset.
+// Same metrics as layoutSubviews: header, 7 slider rows, EQ label + strip, presets, IR row + status, 5-button row.
 + (CGFloat)preferredHeight {
-    return 7.0f + 20.0f + 3.0f + 4.5f + 5.0f * (kRowH + kRowSpacing + kSliderH + kBlockGap) +
-           (kRowH + kRowSpacing + kStripH + kBlockGap) + 1.0f + kPresetH + 4.0f + kResetH + 7.0f;
+    return 7.0f + 20.0f + 3.0f + 4.5f + 7.0f * (kRowH + kRowSpacing + kSliderH + kBlockGap) +
+           (kRowH + kRowSpacing + kStripH + kBlockGap) + 1.0f + kPresetH + 4.0f + kIRH + 2.0f + kIRStatusH + 3.0f + kResetH + 7.0f;
 }
 
 - (void)showPitch:(float)p {
@@ -580,17 +1254,52 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 
 - (void)showWet:(float)wet {
     self.mixSlider.value = wet;
-    self.mixValLabel.text = [NSString stringWithFormat:@"Dry %.0f%% / Wet %.0f%%", (1.0f - wet) * 100.0f, wet * 100.0f];
-    self.mixSlider.accessibilityValue = [NSString stringWithFormat:@"%.0f percent wet", wet * 100.0f];
+    self.mixValLabel.text = [NSString stringWithFormat:@"%.0f%%", wet * 100.0f];
+    self.mixSlider.accessibilityValue = [NSString stringWithFormat:@"%.0f percent", wet * 100.0f];
 }
 
-- (void)showRoom:(float)room {
-    self.roomSlider.value = room;
-    self.roomValLabel.text = [NSString stringWithFormat:@"%.2f", room];
-    self.roomSlider.accessibilityValue = self.roomValLabel.text;
+- (void)showRoom:(float)seconds {
+    self.roomSlider.value = seconds;
+    self.roomValLabel.text = [NSString stringWithFormat:@"%.1f s", seconds];
+    self.roomSlider.accessibilityValue = [NSString stringWithFormat:@"%.1f seconds", seconds];
 }
 
-// Selected band -> Freq and Gain rows (the Freq slider spans only where this band may move: between its neighbours).
+- (void)showDist:(float)percent {
+    self.distSlider.value = percent;
+    self.distValLabel.text = [NSString stringWithFormat:@"%.0f%%", percent];
+    self.distSlider.accessibilityValue = [NSString stringWithFormat:@"%.0f percent", percent];
+}
+
+- (void)showPreamp:(float)dB {
+    self.preampSlider.value = dB;
+    self.preampValLabel.text = fabsf(dB) < 0.05f ? @"0.0 dB" : [NSString stringWithFormat:@"%+0.1f dB", dB];
+    self.preampSlider.accessibilityValue = [NSString stringWithFormat:@"%@ decibels", fabsf(dB) < 0.05f ? @"0" :
+                                            [NSString stringWithFormat:@"%+0.1f", dB]];
+}
+
+- (void)refreshIRStatus {
+    NSString *status = InstagramReverb_GetIRStatus() ?: @"";
+    _irStatusLabel.text = status;
+    _irStatusLabel.textColor = [status hasPrefix:@"ERR"] ? [UIColor colorWithRed:1.0f green:0.45f blue:0.45f alpha:1.0f]
+                             : [status hasPrefix:@"OK "] ? ACCENT_COLOR
+                             : [UIColor colorWithWhite:0.75f alpha:1.0f];
+}
+
+- (void)showIR {
+    NSString *name = InstagramReverb_GetIRName();
+    BOOL hasIR = name.length > 0;
+    BOOL on = InstagramReverb_IsIREnabled();
+    [_irToggleBtn setTitle:(on ? @"IR On" : @"IR Off") forState:UIControlStateNormal];
+    [_irToggleBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    _irToggleBtn.backgroundColor = (hasIR && on) ? ACCENT_COLOR : [UIColor colorWithWhite:1.0f alpha:on ? 0.16f : 0.08f];
+    _irToggleBtn.accessibilityValue = on ? @"On" : @"Off";
+    [_irImportBtn setTitle:(hasIR ? name : @"Import .irs") forState:UIControlStateNormal];
+    _irClearBtn.enabled = hasIR;
+    _irClearBtn.alpha = hasIR ? 1.0f : 0.35f;
+    [self refreshIRStatus];
+}
+
+// Selected band -> Freq and Gain rows
 - (void)showBand {
     int b = (int)self.eqStrip.selectedBand;
     float f = InstagramReverb_GetEQFreq(b), g = InstagramReverb_GetEQGain(b), lo = 20.0f, hi = 18000.0f;
@@ -609,11 +1318,17 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 }
 
 - (void)refreshValues {
+    [self updateModeButtonTitle];
+    [self updateBadgesButtonTitle];
+    [self updateStoriesButtonTitle];
     self.enableSwitch.on = InstagramReverb_IsEnabled();
     self.presetControl.selectedSegmentIndex = InstagramReverb_GetPreset();
     [self showPitch:InstagramReverb_GetPitch()];
     [self showWet:InstagramReverb_GetWet()];
-    [self showRoom:InstagramReverb_GetRoomSize()];
+    [self showRoom:InstagramReverb_GetSpace()];
+    [self showDist:InstagramReverb_GetDecayRate()];
+    [self showPreamp:InstagramReverb_GetPreamp()];
+    [self showIR];
     [self showBand];
 }
 
@@ -648,15 +1363,56 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 }
 
 - (void)roomStep:(float)delta {
-    float room = roundf(fmaxf(0.10f, fminf(0.98f, InstagramReverb_GetRoomSize() + delta)) * 100.0f) / 100.0f;
-    InstagramReverb_SetRoomSize(room);
-    [self showRoom:room];
+    float s = roundf(fmaxf(0.3f, fminf(8.0f, InstagramReverb_GetSpace() + delta)) * 10.0f) / 10.0f;
+    InstagramReverb_SetSpace(s);
+    [self showRoom:s];
 }
-- (void)roomMinusTapped { [self roomStep:-0.08f]; }
-- (void)roomPlusTapped { [self roomStep:0.08f]; }
+- (void)roomMinusTapped { [self roomStep:-0.1f]; }
+- (void)roomPlusTapped { [self roomStep:0.1f]; }
 - (void)roomChanged:(UISlider *)sender {
-    InstagramReverb_SetRoomSize(sender.value);
-    [self showRoom:sender.value];
+    float s = roundf(sender.value * 10.0f) / 10.0f;
+    InstagramReverb_SetSpace(s);
+    [self showRoom:s];
+}
+
+- (void)distStep:(float)delta {
+    float d = roundf(fmaxf(25.0f, fminf(400.0f, InstagramReverb_GetDecayRate() + delta)));
+    InstagramReverb_SetDecayRate(d);
+    [self showDist:d];
+}
+- (void)distMinusTapped { [self distStep:-10.0f]; }
+- (void)distPlusTapped { [self distStep:10.0f]; }
+- (void)distChanged:(UISlider *)sender {
+    float d = roundf(sender.value);
+    InstagramReverb_SetDecayRate(d);
+    [self showDist:d];
+}
+
+- (void)preampStep:(float)delta {
+    float db = roundf(fmaxf(-12.0f, fminf(12.0f, InstagramReverb_GetPreamp() + delta)) * 2.0f) * 0.5f;
+    InstagramReverb_SetPreamp(db);
+    [self showPreamp:db];
+}
+- (void)preampMinusTapped { [self preampStep:-0.5f]; }
+- (void)preampPlusTapped { [self preampStep:0.5f]; }
+- (void)preampChanged:(UISlider *)sender {
+    float db = roundf(sender.value * 2.0f) * 0.5f;
+    InstagramReverb_SetPreamp(db);
+    [self showPreamp:db];
+}
+
+- (void)irToggleTapped {
+    InstagramReverb_SetIREnabled(!InstagramReverb_IsIREnabled());
+    [self showIR];
+}
+
+- (void)irImportTapped {
+    if (self.importIRHandler) self.importIRHandler();
+}
+
+- (void)irClearTapped {
+    InstagramReverb_ClearIR();
+    [self showIR];
 }
 
 - (void)freqStep:(int)direction {
@@ -702,9 +1458,100 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 }
 
 - (void)resetTapped {
-    InstagramReverb_ResetDefaults();  // pitch, reverb, room to defaults; EQ preset 1 selected as saved
+    InstagramReverb_ResetDefaults();
     [self refreshValues];
     if (self.enabledChanged) self.enabledChanged();
+}
+
+- (void)cleanCacheTapped {
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    [self.cleanCacheBtn setTitle:@"Cleaning..." forState:UIControlStateNormal];
+    self.cleanCacheBtn.enabled = NO;
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        uint64_t freed = InstagramCacheCleaner_PerformClean(600.0);
+        InstagramCacheCleaner_CheckpointSQLiteWAL();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            NSString *msg = (freed > (1024ULL * 1024ULL)) ? [NSString stringWithFormat:@"✓ %@", FormatByteCount(freed)] : @"✓ Cleaned!";
+            [strongSelf.cleanCacheBtn setTitle:msg forState:UIControlStateNormal];
+            [strongSelf.cleanCacheBtn setTitleColor:ACCENT_COLOR forState:UIControlStateNormal];
+            [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) s2 = weakSelf;
+                if (!s2) return;
+                [s2.cleanCacheBtn setTitle:@"Clean" forState:UIControlStateNormal];
+                [s2.cleanCacheBtn setTitleColor:[UIColor colorWithWhite:0.75f alpha:1.0f] forState:UIControlStateNormal];
+                s2.cleanCacheBtn.enabled = YES;
+            });
+        });
+    });
+}
+
+- (void)badgesTapped {
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    [[InstagramReverbHUDManager sharedManager] toggleBadges];
+    [self updateBadgesButtonTitle];
+}
+
+- (void)updateBadgesButtonTitle {
+    BOOL hidden = [NSUserDefaults.standardUserDefaults boolForKey:kBadgesHiddenKey];
+    [self.badgesBtn setTitle:(hidden ? @"Badges Off" : @"Badges On") forState:UIControlStateNormal];
+    [self.badgesBtn setTitleColor:(hidden ? [UIColor colorWithWhite:0.75f alpha:1.0f] : ACCENT_COLOR)
+                         forState:UIControlStateNormal];
+}
+
+- (void)storiesTapped {
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    BOOL on = ![NSUserDefaults.standardUserDefaults boolForKey:kStoriesMaxKey];
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:kStoriesMaxKey];
+    [self updateStoriesButtonTitle];
+}
+
+- (void)updateStoriesButtonTitle {
+    BOOL on = [NSUserDefaults.standardUserDefaults boolForKey:kStoriesMaxKey];
+    NSString *title = @"Stories Std";
+    if (on) {
+        long long prog = 0, forced = 0;
+        InstagramDash1440p_GetStoryCounts(&prog, &forced);
+        title = [NSString stringWithFormat:@"HD %lld/%lld", prog, forced];
+    }
+    [self.storiesBtn setTitle:title forState:UIControlStateNormal];
+    [self.storiesBtn setTitleColor:(on ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f])
+                          forState:UIControlStateNormal];
+}
+
+- (void)modeTapped {
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    InstagramDash1440p_CycleMode();
+    [self updateModeButtonTitle];
+}
+
+- (void)updateModeButtonTitle {
+    InstagramDash1440pMode mode = InstagramDash1440p_GetMode();
+    NSString *title = @"Vid Off";
+    switch (mode) {
+        case InstagramDash1440pMode_MaxResolution:      title = @"Vid MAX";  break;
+        case InstagramDash1440pMode_CellularSpoof1080p: title = @"Vid 1080"; break;
+        case InstagramDash1440pMode_CellularLowStart:   title = @"Vid LOW";  break;
+        case InstagramDash1440pMode_CellularABR1080:    title = @"Vid ABR";  break;
+        case InstagramDash1440pMode_Disabled:
+        default:                                        title = @"Vid Off";  break;
+    }
+    BOOL on = (mode != InstagramDash1440pMode_Disabled);
+    [self.modeBtn setTitle:title forState:UIControlStateNormal];
+    [self.modeBtn setTitleColor:(on ? ACCENT_COLOR : [UIColor colorWithWhite:0.75f alpha:1.0f])
+                       forState:UIControlStateNormal];
+}
+
+- (void)onDashStateChanged:(NSNotification *)note {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf updateModeButtonTitle];
+    });
 }
 
 - (void)closeTapped {
@@ -716,22 +1563,29 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 // ============================================================================
 // Manager
 // ============================================================================
-@interface IGRevHUDManager : NSObject
+@interface InstagramReverbHUDManager () <UIDocumentPickerDelegate>
 @property (nonatomic, strong) IGRevOverlayWindow *overlayWindow;
 @property (nonatomic, strong) IGRevFloatingButton *floatingButton;
+@property (nonatomic, strong) InstagramDash1440pPill *dashPill;
+@property (nonatomic, strong) InstagramPerfHUDPill *perfPill;
 @property (nonatomic, strong) IGRevHUDView *hudView;
 @property (nonatomic, assign) BOOL isHUDVisible;
+@property (nonatomic, strong) NSTimer *irTimer;
 @end
 
-@implementation IGRevHUDManager
+@implementation InstagramReverbHUDManager
 
 + (instancetype)sharedManager {
-    static IGRevHUDManager *shared;
+    static InstagramReverbHUDManager *shared;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        shared = [[IGRevHUDManager alloc] init];
+        shared = [[InstagramReverbHUDManager alloc] init];
     });
     return shared;
+}
+
+- (void)dealloc {
+    [_irTimer invalidate];
 }
 
 - (UIWindowScene *)findActiveWindowScene {
@@ -745,10 +1599,10 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 
 - (void)startOverlay {
     UIWindowScene *scene = [self findActiveWindowScene];
-    if (!scene) return;  // no scene yet: try again on the next activation
+    if (!scene) return;
     if (!self.overlayWindow) {
         self.overlayWindow = [[IGRevOverlayWindow alloc] initWithWindowScene:scene];
-        self.overlayWindow.windowLevel = UIWindowLevelNormal + 1000.0f;  // above the player and sheets
+        self.overlayWindow.windowLevel = UIWindowLevelNormal + 1000.0f;
         self.overlayWindow.backgroundColor = [UIColor clearColor];
         self.overlayWindow.rootViewController = [[IGRevOverlayViewController alloc] init];
     } else if (self.overlayWindow.windowScene != scene) {
@@ -763,7 +1617,6 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
         CGFloat size = 44.0f;
         self.floatingButton = [[IGRevFloatingButton alloc] initWithFrame:CGRectMake(0, 0, size, size)];
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:kButtonCenterKey];
-        // Default: right edge, a bit below the middle (clear of the tab bar and the miniplayer)
         CGPoint center = saved ? CGPointFromString(saved)
                                : CGPointMake(container.bounds.size.width - size / 2.0f - 12.0f, container.bounds.size.height * 0.58f);
         self.floatingButton.center = ClampCenter(center, self.floatingButton.bounds.size, container.bounds, UIEdgeInsetsMake(40, 8, 40, 8));
@@ -774,6 +1627,54 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     }
     if (self.floatingButton.superview != container) [container addSubview:self.floatingButton];
     [container bringSubviewToFront:self.floatingButton];
+
+    CGFloat containerW = (container.bounds.size.width > 100.0f) ? container.bounds.size.width : UIScreen.mainScreen.bounds.size.width;
+    CGFloat safeTop = MAX(container.safeAreaInsets.top, self.overlayWindow.safeAreaInsets.top);
+    if (safeTop < 20.0f) {
+        for (UIWindow *w in scene.windows)
+            if (w != self.overlayWindow && w.safeAreaInsets.top > safeTop) safeTop = w.safeAreaInsets.top;
+    }
+    CGFloat dashY = MAX(72.0f, safeTop + 10.0f);
+
+    if (!self.dashPill) {
+        self.dashPill = [[InstagramDash1440pPill alloc] initWithFrame:CGRectMake(containerW - 142.0f, dashY, 130.0f, 20.0f)];
+        [container addSubview:self.dashPill];
+    } else if (self.dashPill.superview != container) {
+        [container addSubview:self.dashPill];
+    }
+
+    if (!self.perfPill) {
+        self.perfPill = [[InstagramPerfHUDPill alloc] initWithFrame:CGRectMake(containerW - 172.0f, dashY + 24.0f, 160.0f, 20.0f)];
+        [container addSubview:self.perfPill];
+    } else if (self.perfPill.superview != container) {
+        [container addSubview:self.perfPill];
+    }
+
+    BOOL badgesHidden = [NSUserDefaults.standardUserDefaults boolForKey:kBadgesHiddenKey];
+    self.dashPill.hidden = badgesHidden;
+    self.perfPill.hidden = badgesHidden;
+    if (badgesHidden) {
+        [self.perfPill stopPolling];
+    } else {
+        [self.dashPill updateAppearance];
+        [self.perfPill startPolling];
+        [self.perfPill refreshMetrics];
+    }
+}
+
+- (BOOL)toggleBadges {
+    BOOL hidden = ![NSUserDefaults.standardUserDefaults boolForKey:kBadgesHiddenKey];
+    [NSUserDefaults.standardUserDefaults setBool:hidden forKey:kBadgesHiddenKey];
+    self.dashPill.hidden = hidden;
+    self.perfPill.hidden = hidden;
+    if (hidden) {
+        [self.perfPill stopPolling];
+    } else {
+        [self.dashPill updateAppearance];
+        [self.perfPill startPolling];
+        [self.perfPill refreshMetrics];
+    }
+    return hidden;
 }
 
 - (void)toggleHUD {
@@ -788,7 +1689,7 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     if (!container) return;
 
     CGRect b = container.bounds;
-    CGFloat hudW = 190.0f, hudH = [IGRevHUDView preferredHeight];
+    CGFloat hudW = 190.0f, hudH = MIN([IGRevHUDView preferredHeight], MAX(200.0f, b.size.height - 60.0f));
     CGRect frame = CGRectMake(b.size.width - hudW - 10.0f, b.size.height - hudH - 100.0f, hudW, hudH);
     if (!self.hudView) {
         self.hudView = [[IGRevHUDView alloc] initWithFrame:frame];
@@ -799,7 +1700,12 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
         self.hudView.enabledChanged = ^{
             [weakSelf.floatingButton refreshAppearance];
         };
+        self.hudView.importIRHandler = ^{
+            [weakSelf presentIRPicker];
+        };
     } else {
+        // Reset scale transform before assigning frame; otherwise UIKit divides bounds by 0.85 on every reopen/IR import.
+        self.hudView.transform = CGAffineTransformIdentity;
         self.hudView.frame = frame;
         [self.hudView refreshValues];
     }
@@ -810,6 +1716,12 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     self.hudView.alpha = 0.0f;
     self.hudView.transform = CGAffineTransformMakeScale(0.85f, 0.85f);
     self.isHUDVisible = YES;
+    [self.hudView refreshIRStatus];
+    [self.irTimer invalidate];
+    __weak typeof(self) timerSelf = self;
+    self.irTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        [timerSelf.hudView refreshIRStatus];
+    }];
     [UIView animateWithDuration:0.25 delay:0 usingSpringWithDamping:0.85f initialSpringVelocity:0.5f
                         options:UIViewAnimationOptionCurveEaseOut animations:^{
         self.hudView.alpha = 1.0f;
@@ -820,22 +1732,60 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 - (void)hideHUD {
     if (!self.isHUDVisible) return;
     self.isHUDVisible = NO;
+    [self.irTimer invalidate];
+    self.irTimer = nil;
     [UIView animateWithDuration:0.2 animations:^{
         self.hudView.alpha = 0.0f;
         self.hudView.transform = CGAffineTransformMakeScale(0.85f, 0.85f);
     } completion:^(BOOL finished) {
-        if (!self.isHUDVisible) [self.hudView removeFromSuperview];  // not if it was reopened meanwhile
+        if (!self.isHUDVisible) [self.hudView removeFromSuperview];
     }];
+}
+
+- (void)presentIRPicker {
+    UIViewController *top = AppTopViewController();
+    if (!top) return;
+    [self hideHUD];
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+        initForOpeningContentTypes:@[UTTypeAudio, UTTypeData] asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [top presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSString *err = nil;
+    BOOL ok = InstagramReverb_ImportIR(url.path, &err);
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    if (!ok) {
+        UIViewController *top = AppTopViewController();
+        if (top) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"IR import failed"
+                                                                           message:(err ?: @"Could not load file.")
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [top presentViewController:alert animated:YES completion:nil];
+        }
+    }
+    [self showHUD];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    [self showHUD];
 }
 
 @end
 
 __attribute__((constructor)) static void InstagramReverbUIInit(void) {
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"InstagramReverb_storiesMax": @YES}];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{kBadgesHiddenKey: @YES, kStoriesMaxKey: @YES}];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification *note) {
-        [[IGRevHUDManager sharedManager] startOverlay];
+        [[InstagramReverbHUDManager sharedManager] startOverlay];
+        InstagramCacheCleaner_StartAutonomousMaintenance();
     }];
 }

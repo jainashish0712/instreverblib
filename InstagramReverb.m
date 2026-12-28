@@ -28,33 +28,17 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import "InstagramReverb.h"
+#import "InstagramReverbConvolver.h"
+#import "InstagramReverbGeode.h"
 
 // ============================================================================
-// DSP (verbatim from InstagramReverb.m except the output stage and the pitch read / fade, see ProcessSampleStereo)
+// DSP: Pitch shifter + parallel independent IR convolver & Geode reverb (taurusspottweak)
 // ============================================================================
-#define COMB_COUNT 4
-#define ALLPASS_COUNT 2
 #define PITCH_BUF_SIZE 4096
 #define PITCH_BUF_MASK (PITCH_BUF_SIZE - 1)
 #define PITCH_FADE_STEP (1.0f / 512.0f)  // direct <-> shifted crossfade, per sample
-
-static const int kCombLengthsL[COMB_COUNT] = {1116, 1188, 1277, 1356};
-static const int kCombLengthsR[COMB_COUNT] = {1139, 1211, 1300, 1379};
-static const int kAllpassLengthsL[ALLPASS_COUNT] = {556, 441};
-static const int kAllpassLengthsR[ALLPASS_COUNT] = {579, 464};
-
-typedef struct {
-    float buffer[1600];
-    int bufSize;
-    int bufIdx;
-    float store;
-} CombFilter;
-
-typedef struct {
-    float buffer[600];
-    int bufSize;
-    int bufIdx;
-} AllpassFilter;
+#define YTR_GEODE_CHUNK 256
+#define LIM_LOOK 64  // 1.33 ms lookahead @ 48 kHz for zero-step peak limiting (power of 2)
 
 typedef struct {
     double b0, b1, b2, a1, a2;                     // normalized peaking-filter coefficients
@@ -66,10 +50,7 @@ typedef struct {
 typedef struct {
     pthread_mutex_t lock;
 
-    CombFilter combL[COMB_COUNT];
-    CombFilter combR[COMB_COUNT];
-    AllpassFilter allpassL[ALLPASS_COUNT];
-    AllpassFilter allpassR[ALLPASS_COUNT];
+    YTRGeode *geode;
 
     float pitchBufL[PITCH_BUF_SIZE];
     float pitchBufR[PITCH_BUF_SIZE];
@@ -77,15 +58,20 @@ typedef struct {
     float pitchPhase;
     float pitchMix;       // 0 = direct input, 1 = shifted; fades so switching pitch on/off (0 st) doesn't click
 
-    float limEnv;         // output limiter: held peak level
-    int limHold;          // samples left before limEnv may fall
+    float limBufL[LIM_LOOK];
+    float limBufR[LIM_LOOK];
+    float limBufG[LIM_LOOK];
+    int limIdx;
+    float limGainEnv;     // output limiter target gain (<= 1.0)
+    float limRel;         // ~100 ms release coeff (matches taurusspottweak SGKeyDSPLimiterRelease)
+    int limHold;          // samples left before limGainEnv may recover
 
     EQBand eq[INSTAGRAMREVERB_EQ_BANDS];
     bool eqOn;            // at least one band active (all flat = the EQ stage is skipped, audio bit-exact)
     bool eqDirty;         // sample rate changed: recompute every band
     bool eqStarted;       // first EQSync done (the headroom gain starts at its target, not at 1)
     int eqTick;           // samples until the next EQSync
-    float eqPre;          // auto headroom: the mix is lowered by the biggest boost (target, set every EQSync)
+    float eqPre;          // kept at 1.0 (no blanket cut when boosting EQ bands; peak limiter handles real peaks)
     float eqPreCur;       // ...applied smoothed per sample: a stepped gain ticks (-55 dB measured vs -98 dB)
     float eqX1L, eqX2L, eqX1R, eqX2R;  // last two samples entering the EQ (seed for a band that switches on)
     float sampleRate;     // stream rate, reported by each audio path (44100 until then)
@@ -97,14 +83,27 @@ typedef struct {
     float pitchRatio;
     float targetPitchRatio;
 
-    float roomSize;
-    float damping;
+    float space;
+    float decay;
     float wet;
     float dry;
+    float preampGain;
 
-    float targetRoomSize;
+    float targetSpace;
+    float targetDecay;
     float targetWet;
     float targetDry;
+    float targetPreampDB;
+    float targetPreampGain;
+
+    YTRConvolver *irConv;
+    int irGen;
+    float irRate;
+    float irInL[YTR_CONV_BLOCK];
+    float irInR[YTR_CONV_BLOCK];
+    float irOutL[YTR_CONV_BLOCK];
+    float irOutR[YTR_CONV_BLOCK];
+    int irPos;
 
     bool enabled;
 } ReverbDSP;
@@ -112,28 +111,24 @@ typedef struct {
 // Shared user parameters written by the public setters; audio runs through per-stream instances.
 static ReverbDSP g_dsp;
 
-static inline float ProcessComb(CombFilter *cf, float input, float feedback, float damp) {
-    float output = cf->buffer[cf->bufIdx];
-    cf->store = (output * (1.0f - damp)) + (cf->store * damp);
-    cf->buffer[cf->bufIdx] = input + (cf->store * feedback);
-    if (++cf->bufIdx >= cf->bufSize) cf->bufIdx = 0;
-    return output;
-}
-
-static inline float ProcessAllpass(AllpassFilter *af, float input) {
-    float bufOut = af->buffer[af->bufIdx];
-    float output = -input + bufOut;
-    af->buffer[af->bufIdx] = input + (bufOut * 0.5f);
-    if (++af->bufIdx >= af->bufSize) af->bufIdx = 0;
-    return output;
-}
+static pthread_mutex_t g_irLock = PTHREAD_MUTEX_INITIALIZER;
+static char g_irPath[1024];
+static char g_irStatus[256] = "No IR loaded";
+static NSString *g_irName = nil;
+static _Atomic int g_irGen = 1;
+static _Atomic bool g_irEnabled = false;
+static _Atomic uint64_t g_irBlocks = 0;
+static _Atomic int g_irPeakMilli = 0;
 
 #define HANN_SIZE 1024
 static float g_hann[HANN_SIZE + 1];
 
 static void InitHannTable(void) {
     for (int k = 0; k <= HANN_SIZE; ++k) {
-        g_hann[k] = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * (float)k / (float)HANN_SIZE));
+        float h = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * (float)k / (float)HANN_SIZE));
+        float h1 = 1.0f - h;
+        // Equal-power crossfade without slope cusps: w0(off0)^2 + w1(off1)^2 == 1 at every sample.
+        g_hann[k] = h / sqrtf(h * h + h1 * h1);
     }
 }
 
@@ -290,7 +285,9 @@ static void EQSync(ReverbDSP *dsp) {
         }
     }
     dsp->eqDirty = false;
-    dsp->eqPre = powf(10.0f, -maxBoost / 20.0f);
+    // Keep eqPre at unity so boosting one band never drops the rest of the mix; the peak limiter handles real peaks.
+    (void)maxBoost;
+    dsp->eqPre = 1.0f;
     if (!dsp->eqStarted) {  // new stream: no fade from 1 (a boosted preset would start ~11 ms too loud)
         dsp->eqPreCur = dsp->eqPre;
         dsp->eqStarted = true;
@@ -310,117 +307,156 @@ static inline void DSPSetSampleRate(ReverbDSP *dsp, double rate) {
         dsp->sampleRate = (float)rate;
         dsp->eqDirty = true;
         dsp->eqTick = 0;  // recompute on the next sample
+        YTRGeodeSetSampleRate(dsp->geode, rate);
+        dsp->limRel = expf(-1.0f / (0.100f * dsp->sampleRate));
     }
 }
 
-static inline void ProcessSampleStereo(ReverbDSP *dsp, float inL, float inR, float *outL, float *outR) {
-    if (dsp->eqTick-- <= 0) {
-        dsp->eqTick = EQ_SYNC_FRAMES - 1;
-        EQSync(dsp);
-    }
-    dsp->roomSize += 0.005f * (dsp->targetRoomSize - dsp->roomSize);
-    dsp->wet += 0.005f * (dsp->targetWet - dsp->wet);
-    dsp->dry += 0.005f * (dsp->targetDry - dsp->dry);
+static inline void ProcessBlockStereo(ReverbDSP *dsp, const float *inL, const float *inR, float *outL, float *outR, UInt32 count) {
+    float dryL[YTR_GEODE_CHUNK], dryR[YTR_GEODE_CHUNK];
+    float revInL[YTR_GEODE_CHUNK], revInR[YTR_GEODE_CHUNK];
+    float irL[YTR_GEODE_CHUNK], irR[YTR_GEODE_CHUNK];
+    float wetL[YTR_GEODE_CHUNK], wetR[YTR_GEODE_CHUNK];
+    bool hasIR = dsp->irConv != NULL;
 
-    if (fabsf(dsp->targetPitchRatio - dsp->pitchRatio) > 0.0001f) {
-        dsp->pitchRatio += 0.002f * (dsp->targetPitchRatio - dsp->pitchRatio);
-        dsp->semitones += 0.002f * (dsp->targetSemitones - dsp->semitones);
-    }
-
-    float pInL = inL;
-    float pInR = inR;
-
-    // History is written even while pitch is off (0 semitones), so switching it on doesn't replay stale audio.
-    dsp->pitchBufL[dsp->pitchWriteIdx] = inL;
-    dsp->pitchBufR[dsp->pitchWriteIdx] = inR;
-
-    // The Instagram code switched hard between the direct input and the shifter's read (8 to 1040 samples back) when
-    // the ratio crossed 1 +- 0.005: a click on every move to or from 0 st (e.g. Reset from 0 st). Now the shifter
-    // keeps running while it fades in or out over 512 samples (~11 ms); at 0 st after the fade it's bypassed as before.
-    if (fabsf(dsp->targetPitchRatio - 1.0f) > 0.005f) dsp->pitchMix = fminf(1.0f, dsp->pitchMix + PITCH_FADE_STEP);
-    else if (dsp->pitchMix > 0.0f) dsp->pitchMix = fmaxf(0.0f, dsp->pitchMix - PITCH_FADE_STEP);
-    if (dsp->pitchMix > 0.0f) {
-        float windowSize = 1024.0f;
-        float halfWindow = windowSize * 0.5f;
-
-        float off0 = dsp->pitchPhase;
-        float off1 = dsp->pitchPhase + halfWindow;
-        if (off1 >= windowSize) off1 -= windowSize;
-
-        float w0 = HannLookup(off0);
-        float w1 = 1.0f - w0;
-
-        float sL0, sR0, sL1, sR1;
-        SincRead(dsp, off0, &sL0, &sR0);
-        SincRead(dsp, off1, &sL1, &sR1);
-
-        pInL = (sL0 * w0) + (sL1 * w1);
-        pInR = (sR0 * w0) + (sR1 * w1);
-        if (dsp->pitchMix < 1.0f) {
-            pInL = inL + dsp->pitchMix * (pInL - inL);
-            pInR = inR + dsp->pitchMix * (pInR - inR);
+    for (UInt32 i = 0; i < count; ++i) {
+        if (fabsf(dsp->targetPitchRatio - dsp->pitchRatio) > 0.0001f) {
+            dsp->pitchRatio += 0.002f * (dsp->targetPitchRatio - dsp->pitchRatio);
+            dsp->semitones += 0.002f * (dsp->targetSemitones - dsp->semitones);
         }
 
-        dsp->pitchPhase += (1.0f - dsp->pitchRatio);
-        while (dsp->pitchPhase >= windowSize) dsp->pitchPhase -= windowSize;
-        while (dsp->pitchPhase < 0.0f) dsp->pitchPhase += windowSize;
-    }
-    dsp->pitchWriteIdx = (dsp->pitchWriteIdx + 1) & PITCH_BUF_MASK;
+        float pInL = inL[i], pInR = inR[i];
+        dsp->pitchBufL[dsp->pitchWriteIdx] = pInL;
+        dsp->pitchBufR[dsp->pitchWriteIdx] = pInR;
 
-    float combInL = pInL * 0.20f;
-    float combInR = pInR * 0.20f;
-    float combSumL = 0.0f;
-    float combSumR = 0.0f;
-    for (int i = 0; i < COMB_COUNT; ++i) {
-        combSumL += ProcessComb(&dsp->combL[i], combInL, dsp->roomSize, dsp->damping);
-        combSumR += ProcessComb(&dsp->combR[i], combInR, dsp->roomSize, dsp->damping);
-    }
-
-    float revL = combSumL;
-    float revR = combSumR;
-    for (int i = 0; i < ALLPASS_COUNT; ++i) {
-        revL = ProcessAllpass(&dsp->allpassL[i], revL);
-        revR = ProcessAllpass(&dsp->allpassR[i], revR);
-    }
-
-    float wetL = (revL * 0.85f) + (revR * 0.15f);
-    float wetR = (revR * 0.85f) + (revL * 0.15f);
-
-    float oL = (pInL * dsp->dry) + (wetL * dsp->wet);
-    float oR = (pInR * dsp->dry) + (wetR * dsp->wet);
-
-    // EQ: only active bands run; with every band at 0 dB this whole block is skipped.
-    float eqInL = oL, eqInR = oR;
-    if (dsp->eqOn) {
-        double l = oL, r = oR;
-        for (int i = 0; i < INSTAGRAMREVERB_EQ_BANDS; ++i) {
-            EQBand *b = &dsp->eq[i];
-            if (!b->active) continue;
-            l = EQBiquad(b, l, &b->x1L, &b->x2L, &b->y1L, &b->y2L);
-            r = EQBiquad(b, r, &b->x1R, &b->x2R, &b->y1R, &b->y2R);
+        if (fabsf(dsp->targetPitchRatio - 1.0f) > 0.005f) dsp->pitchMix = fminf(1.0f, dsp->pitchMix + PITCH_FADE_STEP);
+        else if (dsp->pitchMix > 0.0f) dsp->pitchMix = fmaxf(0.0f, dsp->pitchMix - PITCH_FADE_STEP);
+        if (dsp->pitchMix > 0.0f) {
+            float windowSize = 1024.0f;
+            float off0 = dsp->pitchPhase;
+            float off1 = off0 + windowSize * 0.5f;
+            if (off1 >= windowSize) off1 -= windowSize;
+            float w0 = HannLookup(off0), w1 = HannLookup(off1);
+            float sL0, sR0, sL1, sR1;
+            SincRead(dsp, off0, &sL0, &sR0);
+            SincRead(dsp, off1, &sL1, &sR1);
+            float shL = (sL0 * w0) + (sL1 * w1);
+            float shR = (sR0 * w0) + (sR1 * w1);
+            pInL = dsp->pitchMix < 1.0f ? (pInL + dsp->pitchMix * (shL - pInL)) : shL;
+            pInR = dsp->pitchMix < 1.0f ? (pInR + dsp->pitchMix * (shR - pInR)) : shR;
+            dsp->pitchPhase += (1.0f - dsp->pitchRatio);
+            while (dsp->pitchPhase >= windowSize) dsp->pitchPhase -= windowSize;
+            while (dsp->pitchPhase < 0.0f) dsp->pitchPhase += windowSize;
         }
-        dsp->eqPreCur += 0.002f * (dsp->eqPre - dsp->eqPreCur);  // ~11 ms at 44.1 kHz
-        oL = (float)(l * dsp->eqPreCur);
-        oR = (float)(r * dsp->eqPreCur);
-    }
-    dsp->eqX2L = dsp->eqX1L; dsp->eqX1L = eqInL;
-    dsp->eqX2R = dsp->eqX1R; dsp->eqX1R = eqInR;
+        dsp->pitchWriteIdx = (dsp->pitchWriteIdx + 1) & PITCH_BUF_MASK;
 
-    // Output stage. The Instagram code ran every sample through a soft clip, x(27+x^2)/(27+9x^2), which bends quiet
-    // samples too: on loud music at default settings that added intermodulation at -39 dB in the 10-200 Hz band
-    // around the music (vs -61 dB without it) - the faint background buzz. This limiter is exactly transparent while
-    // the mix stays under 0.98 (at default settings, full-scale music, noise and drums peaked at 0.59-0.75 in tests,
-    // so it never acted). When it does act, the gain is held while the signal stays loud (no per-cycle ripple on
-    // bass) and recovers over ~0.2 s.
-    float peak = fmaxf(fabsf(oL), fabsf(oR));
-    if (peak > dsp->limEnv) dsp->limEnv = peak;
-    if (peak > dsp->limEnv * 0.9f) dsp->limHold = 2048;
-    else if (dsp->limHold > 0) dsp->limHold--;
-    else dsp->limEnv *= 0.9999f;
-    float g = 1.0f;
-    if (dsp->limEnv > 0.98f) g = 0.98f / dsp->limEnv;
-    *outL = Clamp1(oL * g);
-    *outR = Clamp1(oR * g);
+        dryL[i] = pInL;
+        dryR[i] = pInR;
+        if (hasIR) {
+            // Independent parallel IR (always 100%); irInL/R before overwrite keeps Geode time-aligned at 1024f.
+            int pos = dsp->irPos;
+            irL[i] = dsp->irOutL[pos];
+            irR[i] = dsp->irOutR[pos];
+            revInL[i] = dsp->irInL[pos];
+            revInR[i] = dsp->irInR[pos];
+            dsp->irInL[pos] = pInL;
+            dsp->irInR[pos] = pInR;
+            if (++pos >= YTR_CONV_BLOCK) {
+                memcpy(dsp->irOutL, dsp->irInL, sizeof(dsp->irOutL));
+                memcpy(dsp->irOutR, dsp->irInR, sizeof(dsp->irOutR));
+                YTRConvolverProcess(dsp->irConv, dsp->irOutL, dsp->irOutR);
+                float blkPeak = 0.0f;
+                for (int k = 0; k < YTR_CONV_BLOCK; ++k) {
+                    float p = fmaxf(fabsf(dsp->irOutL[k]), fabsf(dsp->irOutR[k]));
+                    if (p > blkPeak) blkPeak = p;
+                }
+                atomic_fetch_add(&g_irBlocks, 1);
+                atomic_store(&g_irPeakMilli, (int)lroundf(fminf(99.99f, blkPeak) * 1000.0f));
+                pos = 0;
+            }
+            dsp->irPos = pos;
+        } else {
+            revInL[i] = pInL;
+            revInR[i] = pInR;
+        }
+    }
+
+    if (dsp->geode) {
+        YTRGeodeRun(dsp->geode, revInL, revInR, wetL, wetR, count);
+    } else {
+        memset(wetL, 0, count * sizeof(float));
+        memset(wetR, 0, count * sizeof(float));
+    }
+
+    for (UInt32 i = 0; i < count; ++i) {
+        if (dsp->eqTick-- <= 0) {
+            dsp->eqTick = EQ_SYNC_FRAMES - 1;
+            EQSync(dsp);
+        }
+        dsp->wet += 0.005f * (dsp->targetWet - dsp->wet);
+        dsp->dry += 0.005f * (dsp->targetDry - dsp->dry);
+
+        float mix = fmaxf(0.0f, fminf(1.0f, dsp->wet));
+        float wetGain = mix <= 0.0f ? 0.0f : sinf(mix * ((float)M_PI * 0.5f));
+        float oL, oR;
+        if (hasIR) {
+            oL = irL[i] + (wetL[i] * wetGain);
+            oR = irR[i] + (wetR[i] * wetGain);
+        } else {
+            float dryGain = mix >= 1.0f ? 0.0f : cosf(mix * ((float)M_PI * 0.5f));
+            oL = (dryL[i] * dryGain) + (wetL[i] * wetGain);
+            oR = (dryR[i] * dryGain) + (wetR[i] * wetGain);
+        }
+
+        // EQ: only active bands run; with every band at 0 dB this whole block is skipped.
+        float eqInL = oL, eqInR = oR;
+        if (dsp->eqOn) {
+            double l = oL, r = oR;
+            for (int bIdx = 0; bIdx < INSTAGRAMREVERB_EQ_BANDS; ++bIdx) {
+                EQBand *b = &dsp->eq[bIdx];
+                if (!b->active) continue;
+                l = EQBiquad(b, l, &b->x1L, &b->x2L, &b->y1L, &b->y2L);
+                r = EQBiquad(b, r, &b->x1R, &b->x2R, &b->y1R, &b->y2R);
+            }
+            dsp->eqPreCur += 0.002f * (dsp->eqPre - dsp->eqPreCur);  // ~11 ms at 44.1 kHz
+            oL = (float)(l * dsp->eqPreCur);
+            oR = (float)(r * dsp->eqPreCur);
+        }
+        dsp->eqX2L = dsp->eqX1L; dsp->eqX1L = eqInL;
+        dsp->eqX2R = dsp->eqX1R; dsp->eqX1R = eqInR;
+
+        // Smoothed preamp (-12..+12 dB) before lookahead limiter so loud overdrive never tears or clicks.
+        dsp->preampGain += 0.005f * (dsp->targetPreampGain - dsp->preampGain);
+        oL *= dsp->preampGain;
+        oR *= dsp->preampGain;
+
+        // 64-sample (1.33 ms @ 48 kHz) lookahead peak limiter: transparent below -0.5 dBFS (0.944),
+        // boxcar-ramped attack (no step corners/tearing), 21 ms hold, 100 ms release.
+        const float kLimThr = 0.944f;
+        float peak = fmaxf(fabsf(oL), fabsf(oR));
+        float reqG = peak > kLimThr ? (kLimThr / peak) : 1.0f;
+        if (reqG < dsp->limGainEnv) {
+            dsp->limGainEnv = reqG;
+            dsp->limHold = 1024;
+        } else if (reqG <= dsp->limGainEnv * 1.11f) {
+            dsp->limHold = 1024;
+        } else if (dsp->limHold > 0) {
+            dsp->limHold--;
+        } else {
+            dsp->limGainEnv = 1.0f - (1.0f - dsp->limGainEnv) * dsp->limRel;
+        }
+        int lIdx = dsp->limIdx;
+        float dL = dsp->limBufL[lIdx], dR = dsp->limBufR[lIdx];
+        dsp->limBufL[lIdx] = oL;
+        dsp->limBufR[lIdx] = oR;
+        dsp->limBufG[lIdx] = dsp->limGainEnv;
+        dsp->limIdx = (lIdx + 1) & (LIM_LOOK - 1);
+        float sumG = 0.0f;
+        for (int k = 0; k < LIM_LOOK; ++k) sumG += dsp->limBufG[k];
+        float g = sumG * (1.0f / (float)LIM_LOOK);
+        outL[i] = Clamp1(dL * g);
+        outR[i] = Clamp1(dR * g);
+    }
 }
 
 // Float32 buffers: interleaved (1 buffer) or non-interleaved (2+ buffers, first two used). The frame count is capped
@@ -433,11 +469,9 @@ static inline void ProcessAudioBufferList(ReverbDSP *dsp, UInt32 inNumberFrames,
         float *bufR = (float *)ioData->mBuffers[1].mData;
         if (!bufL || !bufR) return;
         inNumberFrames = MIN(inNumberFrames, (UInt32)(MIN(ioData->mBuffers[0].mDataByteSize, ioData->mBuffers[1].mDataByteSize) / sizeof(float)));
-        for (UInt32 frame = 0; frame < inNumberFrames; ++frame) {
-            float outL = 0.0f, outR = 0.0f;
-            ProcessSampleStereo(dsp, bufL[frame], bufR[frame], &outL, &outR);
-            bufL[frame] = outL;
-            bufR[frame] = outR;
+        for (UInt32 off = 0; off < inNumberFrames; off += YTR_GEODE_CHUNK) {
+            UInt32 n = MIN((UInt32)YTR_GEODE_CHUNK, inNumberFrames - off);
+            ProcessBlockStereo(dsp, bufL + off, bufR + off, bufL + off, bufR + off, n);
         }
     } else if (ioData->mNumberBuffers == 1) {
         float *buf = (float *)ioData->mBuffers[0].mData;
@@ -447,44 +481,50 @@ static inline void ProcessAudioBufferList(ReverbDSP *dsp, UInt32 inNumberFrames,
         if (channels == 0) channels = (UInt32)(bytes / (inNumberFrames * sizeof(float)));
         if (channels == 0) return;  // less than one sample per frame: not the float32 layout this expects
         inNumberFrames = MIN(inNumberFrames, (UInt32)(bytes / (channels * sizeof(float))));
+        float inL[YTR_GEODE_CHUNK], inR[YTR_GEODE_CHUNK], outL[YTR_GEODE_CHUNK], outR[YTR_GEODE_CHUNK];
         if (channels >= 2) {
-            for (UInt32 frame = 0; frame < inNumberFrames; ++frame) {
-                UInt32 idxL = frame * channels;
-                float outL = 0.0f, outR = 0.0f;
-                ProcessSampleStereo(dsp, buf[idxL], buf[idxL + 1], &outL, &outR);
-                buf[idxL] = outL;
-                buf[idxL + 1] = outR;
+            for (UInt32 off = 0; off < inNumberFrames; off += YTR_GEODE_CHUNK) {
+                UInt32 n = MIN((UInt32)YTR_GEODE_CHUNK, inNumberFrames - off);
+                for (UInt32 i = 0; i < n; ++i) {
+                    UInt32 idx = (off + i) * channels;
+                    inL[i] = buf[idx];
+                    inR[i] = buf[idx + 1];
+                }
+                ProcessBlockStereo(dsp, inL, inR, outL, outR, n);
+                for (UInt32 i = 0; i < n; ++i) {
+                    UInt32 idx = (off + i) * channels;
+                    buf[idx] = outL[i];
+                    buf[idx + 1] = outR[i];
+                }
             }
         } else {
-            for (UInt32 frame = 0; frame < inNumberFrames; ++frame) {
-                float outL = 0.0f, outR = 0.0f;
-                ProcessSampleStereo(dsp, buf[frame], buf[frame], &outL, &outR);
-                buf[frame] = (outL + outR) * 0.5f;
+            for (UInt32 off = 0; off < inNumberFrames; off += YTR_GEODE_CHUNK) {
+                UInt32 n = MIN((UInt32)YTR_GEODE_CHUNK, inNumberFrames - off);
+                ProcessBlockStereo(dsp, buf + off, buf + off, outL, outR, n);
+                for (UInt32 i = 0; i < n; ++i) buf[off + i] = (outL[i] + outR[i]) * 0.5f;
             }
         }
     }
 }
 
 static ReverbDSP *DSPCreateInstance(void) {
-    ReverbDSP *dsp = (ReverbDSP *)calloc(1, sizeof(ReverbDSP));  // ~93 KB, zeroed = silent delay lines
+    ReverbDSP *dsp = (ReverbDSP *)calloc(1, sizeof(ReverbDSP));
     if (!dsp) return NULL;
-    for (int i = 0; i < COMB_COUNT; ++i) {
-        dsp->combL[i].bufSize = kCombLengthsL[i];
-        dsp->combR[i].bufSize = kCombLengthsR[i];
-    }
-    for (int i = 0; i < ALLPASS_COUNT; ++i) {
-        dsp->allpassL[i].bufSize = kAllpassLengthsL[i];
-        dsp->allpassR[i].bufSize = kAllpassLengthsR[i];
-    }
-    dsp->damping = g_dsp.damping;
-    dsp->roomSize = dsp->targetRoomSize = g_dsp.targetRoomSize;
+    dsp->space = dsp->targetSpace = g_dsp.targetSpace;
+    dsp->decay = dsp->targetDecay = g_dsp.targetDecay;
     dsp->wet = dsp->targetWet = g_dsp.targetWet;
     dsp->dry = dsp->targetDry = g_dsp.targetDry;
+    dsp->preampGain = dsp->targetPreampGain = g_dsp.targetPreampGain;
+    dsp->targetPreampDB = g_dsp.targetPreampDB;
     dsp->semitones = dsp->targetSemitones = g_dsp.targetSemitones;
     dsp->pitchRatio = dsp->targetPitchRatio = g_dsp.targetPitchRatio;
     dsp->pitchMix = fabsf(dsp->targetPitchRatio - 1.0f) > 0.005f ? 1.0f : 0.0f;  // a new stream starts shifted, as before
     dsp->enabled = g_dsp.enabled;
     dsp->sampleRate = 44100.0f;
+    dsp->limGainEnv = 1.0f;
+    dsp->limRel = expf(-1.0f / (0.100f * dsp->sampleRate));
+    for (int i = 0; i < LIM_LOOK; ++i) dsp->limBufG[i] = 1.0f;
+    dsp->geode = YTRGeodeCreate(dsp->sampleRate, dsp->space, dsp->decay);
     dsp->eqPre = dsp->eqPreCur = 1.0f;
     dsp->eqDirty = true;  // the first sample's EQSync computes the bands (already at the user's values: no glide)
     for (int i = 0; i < INSTAGRAMREVERB_EQ_BANDS; ++i) {
@@ -495,20 +535,22 @@ static ReverbDSP *DSPCreateInstance(void) {
 }
 
 // Processing switched back on: forget the audio from before it was switched off (the pitch taps would replay up to
-// 23 ms of it, the reverb its old tail). Same state as a fresh instance after a seek; buffer sizes are kept.
+// 23 ms of it, the reverb its old tail). Same state as a fresh instance after a seek.
 static void DSPClearHistory(ReverbDSP *dsp) {
-    for (int i = 0; i < COMB_COUNT; ++i) {
-        memset(dsp->combL[i].buffer, 0, sizeof(dsp->combL[i].buffer));
-        memset(dsp->combR[i].buffer, 0, sizeof(dsp->combR[i].buffer));
-        dsp->combL[i].store = dsp->combR[i].store = 0.0f;
-    }
-    for (int i = 0; i < ALLPASS_COUNT; ++i) {
-        memset(dsp->allpassL[i].buffer, 0, sizeof(dsp->allpassL[i].buffer));
-        memset(dsp->allpassR[i].buffer, 0, sizeof(dsp->allpassR[i].buffer));
-    }
+    YTRGeodeReset(dsp->geode);
+    YTRConvolverReset(dsp->irConv);
     memset(dsp->pitchBufL, 0, sizeof(dsp->pitchBufL));
     memset(dsp->pitchBufR, 0, sizeof(dsp->pitchBufR));
-    dsp->limEnv = 0.0f;
+    memset(dsp->irInL, 0, sizeof(dsp->irInL));
+    memset(dsp->irInR, 0, sizeof(dsp->irInR));
+    memset(dsp->irOutL, 0, sizeof(dsp->irOutL));
+    memset(dsp->irOutR, 0, sizeof(dsp->irOutR));
+    dsp->irPos = 0;
+    memset(dsp->limBufL, 0, sizeof(dsp->limBufL));
+    memset(dsp->limBufR, 0, sizeof(dsp->limBufR));
+    for (int i = 0; i < LIM_LOOK; ++i) dsp->limBufG[i] = 1.0f;
+    dsp->limIdx = 0;
+    dsp->limGainEnv = 1.0f;
     dsp->limHold = 0;
     for (int i = 0; i < INSTAGRAMREVERB_EQ_BANDS; ++i) dsp->eq[i].active = false;  // re-seeded from silence below
     dsp->eqX1L = dsp->eqX2L = dsp->eqX1R = dsp->eqX2R = 0.0f;
@@ -516,21 +558,194 @@ static void DSPClearHistory(ReverbDSP *dsp) {
     dsp->eqTick = 0;
 }
 
+static void SetIRStatus(const char *msg) {
+    pthread_mutex_lock(&g_irLock);
+    snprintf(g_irStatus, sizeof(g_irStatus), "%s", msg ? msg : "");
+    pthread_mutex_unlock(&g_irLock);
+}
+
+typedef struct {
+    _Atomic int refs;
+    YTRImpulse imp;
+    double rate;
+    char path[1024];
+} YTRSharedImpulse;
+
+static YTRSharedImpulse *g_irCached[2] = {NULL, NULL};
+static double g_irLoadingRate = 0.0;
+static char g_irLoadingPath[1024];
+static int g_irLoadingGen = 0;
+
+static YTRSharedImpulse *SharedImpulseRetain(YTRSharedImpulse *s) {
+    if (s) atomic_fetch_add(&s->refs, 1);
+    return s;
+}
+
+static void SharedImpulseRelease(YTRSharedImpulse *s) {
+    if (s && atomic_fetch_sub(&s->refs, 1) == 1) {
+        YTRFreeImpulse(&s->imp);
+        free(s);
+    }
+}
+
+static void CacheDecodedImpulse(const char *path, double rate, YTRImpulse *imp) {
+    if (!imp) return;
+    YTRSharedImpulse *s = (YTRSharedImpulse *)calloc(1, sizeof(YTRSharedImpulse));
+    if (!s) { YTRFreeImpulse(imp); return; }
+    atomic_store(&s->refs, 1);
+    s->imp = *imp;
+    memset(imp, 0, sizeof(*imp));
+    s->rate = rate;
+    snprintf(s->path, sizeof(s->path), "%s", path ? path : "");
+
+    YTRSharedImpulse *old0 = NULL, *old1 = NULL;
+    pthread_mutex_lock(&g_irLock);
+    if (g_irCached[0] && strcmp(g_irCached[0]->path, s->path) != 0) {
+        old0 = g_irCached[0]; g_irCached[0] = NULL;
+        old1 = g_irCached[1]; g_irCached[1] = NULL;
+    } else if (g_irCached[0] && fabs(g_irCached[0]->rate - rate) < 1.0) {
+        old0 = g_irCached[0]; g_irCached[0] = g_irCached[1]; g_irCached[1] = NULL;
+    } else {
+        old1 = g_irCached[1];
+    }
+    g_irCached[1] = g_irCached[0];
+    g_irCached[0] = s;
+    pthread_mutex_unlock(&g_irLock);
+    SharedImpulseRelease(old0);
+    SharedImpulseRelease(old1);
+}
+
+static void PreloadImpulseAsync(const char *path, double rate, int gen) {
+    if (!path || !path[0]) return;
+    pthread_mutex_lock(&g_irLock);
+    for (int i = 0; i < 2; ++i) {
+        if (g_irCached[i] && strcmp(g_irCached[i]->path, path) == 0 && fabs(g_irCached[i]->rate - rate) < 1.0) {
+            pthread_mutex_unlock(&g_irLock);
+            return;
+        }
+    }
+    if (g_irLoadingGen == gen && fabs(g_irLoadingRate - rate) < 1.0 && strcmp(g_irLoadingPath, path) == 0) {
+        pthread_mutex_unlock(&g_irLock);
+        return;
+    }
+    snprintf(g_irLoadingPath, sizeof(g_irLoadingPath), "%s", path);
+    g_irLoadingRate = rate;
+    g_irLoadingGen = gen;
+    pthread_mutex_unlock(&g_irLock);
+
+    char *pathCopy = strdup(path);
+    if (!pathCopy) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char errBuf[192] = {0};
+        YTRImpulse imp;
+        bool ok = YTRReadImpulse(pathCopy, rate, &imp, errBuf, sizeof(errBuf));
+
+        pthread_mutex_lock(&g_irLock);
+        bool stillCurrent = (strcmp(g_irPath, pathCopy) == 0) && atomic_load(&g_irEnabled) && (atomic_load(&g_irGen) == gen);
+        if (strcmp(g_irLoadingPath, pathCopy) == 0 && fabs(g_irLoadingRate - rate) < 1.0) {
+            g_irLoadingPath[0] = '\0';
+            g_irLoadingRate = 0.0;
+        }
+        pthread_mutex_unlock(&g_irLock);
+
+        if (!stillCurrent) {
+            if (ok) YTRFreeImpulse(&imp);
+            free(pathCopy);
+            return;
+        }
+        if (!ok) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "ERR %.0fHz: %s", rate, errBuf[0] ? errBuf : "read failed");
+            SetIRStatus(msg);
+            free(pathCopy);
+            return;
+        }
+        CacheDecodedImpulse(pathCopy, rate, &imp);
+        free(pathCopy);
+    });
+}
+
+static void DSPSyncIR(ReverbDSP *dsp) {
+    int gen = atomic_load(&g_irGen);
+    bool irOn = atomic_load(&g_irEnabled);
+    if (gen == dsp->irGen && (!irOn || dsp->irRate == dsp->sampleRate)) return;
+    dsp->irRate = dsp->sampleRate;
+    if (dsp->irConv) {
+        YTRConvolverFree(dsp->irConv);
+        dsp->irConv = NULL;
+    }
+    memset(dsp->irInL, 0, sizeof(dsp->irInL));
+    memset(dsp->irInR, 0, sizeof(dsp->irInR));
+    memset(dsp->irOutL, 0, sizeof(dsp->irOutL));
+    memset(dsp->irOutR, 0, sizeof(dsp->irOutR));
+    dsp->irPos = 0;
+    if (!irOn) {
+        dsp->irGen = gen;
+        return;
+    }
+    char path[1024] = {0};
+    YTRSharedImpulse *cached = NULL;
+    pthread_mutex_lock(&g_irLock);
+    memcpy(path, g_irPath, sizeof(path));
+    for (int i = 0; i < 2; ++i) {
+        if (g_irCached[i] && strcmp(g_irCached[i]->path, path) == 0 && fabs(g_irCached[i]->rate - dsp->sampleRate) < 1.0) {
+            cached = SharedImpulseRetain(g_irCached[i]);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_irLock);
+    if (!path[0]) {
+        dsp->irGen = gen;
+        SetIRStatus("No IR loaded");
+        return;
+    }
+    if (!cached) {
+        // Keep dsp->irGen stale so the next buffer retries once background decoding finishes.
+        PreloadImpulseAsync(path, dsp->sampleRate, gen);
+        return;
+    }
+    dsp->irGen = gen;
+    dsp->irConv = YTRConvolverCreate((const float *const *)cached->imp.responses, cached->imp.paths, cached->imp.length);
+    int paths = cached->imp.paths;
+    size_t len = cached->imp.length;
+    SharedImpulseRelease(cached);
+    if (!dsp->irConv) {
+        SetIRStatus("ERR: YTRConvolverCreate failed");
+        return;
+    }
+    atomic_store(&g_irBlocks, 0);
+    atomic_store(&g_irPeakMilli, 0);
+    char msg[256];
+    snprintf(msg, sizeof(msg), "OK %dch %.1fkHz %zuf", paths, dsp->sampleRate / 1000.0f, len);
+    SetIRStatus(msg);
+}
+
 // Lock-free on purpose (may run on a real-time thread): aligned 32-bit reads can't tear on arm64.
 // Called for every buffer, also while processing is off, so the instance sees the off -> on switch.
 static inline void DSPSyncParams(ReverbDSP *dsp) {
-    dsp->targetRoomSize = g_dsp.targetRoomSize;
+    float space = g_dsp.targetSpace;
+    float decay = g_dsp.targetDecay;
+    if (space != dsp->space || decay != dsp->decay) {
+        dsp->space = dsp->targetSpace = space;
+        dsp->decay = dsp->targetDecay = decay;
+        YTRGeodeSet(dsp->geode, space, decay);
+    }
     dsp->targetWet = g_dsp.targetWet;
     dsp->targetDry = g_dsp.targetDry;
+    dsp->targetPreampGain = g_dsp.targetPreampGain;
     dsp->targetSemitones = g_dsp.targetSemitones;
     dsp->targetPitchRatio = g_dsp.targetPitchRatio;
-    dsp->damping = g_dsp.damping;
     bool on = g_dsp.enabled;
     if (on && !dsp->enabled) DSPClearHistory(dsp);
     dsp->enabled = on;
+    DSPSyncIR(dsp);
 }
 
 static void DSPDestroyInstance(ReverbDSP *dsp) {
+    if (dsp) {
+        YTRConvolverFree(dsp->irConv);
+        YTRGeodeFree(dsp->geode);
+    }
     free(dsp);
 }
 
@@ -627,11 +842,11 @@ typedef struct {
     UInt32 packets;
     UInt32 channels;
     bool used;
-} IGRInput;
+} YTRInput;
 
-static OSStatus IGRInputProc(AudioConverterRef c, UInt32 *ioPackets, AudioBufferList *io,
+static OSStatus YTRInputProc(AudioConverterRef c, UInt32 *ioPackets, AudioBufferList *io,
                              AudioStreamPacketDescription **outDescs, void *ud) {
-    IGRInput *in = (IGRInput *)ud;
+    YTRInput *in = (YTRInput *)ud;
     if (in->used || in->packets == 0) {
         *ioPackets = 0;
         return kNoMoreInput;
@@ -668,7 +883,7 @@ static CMSampleBufferRef StreamProcess(IGRStream *s, CMSampleBufferRef sb, BOOL 
         s->havePTS = NO;
     }
 
-    IGRInput in = {0};
+    YTRInput in = {0};
     in.channels = src->mChannelsPerFrame;
     in.packets = (UInt32)samples;
     AudioBufferList *abl = NULL;
@@ -721,7 +936,7 @@ static CMSampleBufferRef StreamProcess(IGRStream *s, CMSampleBufferRef sb, BOOL 
         out.mBuffers[0].mNumberChannels = s->outASBD.mChannelsPerFrame;
         out.mBuffers[0].mDataByteSize = frames * bpf;
         out.mBuffers[0].mData = s->scratch;
-        st = AudioConverterFillComplexBuffer(s->conv, IGRInputProc, &in, &frames, &out, NULL);
+        st = AudioConverterFillComplexBuffer(s->conv, YTRInputProc, &in, &frames, &out, NULL);
         if (frames) [pcm appendBytes:s->scratch length:(NSUInteger)frames * bpf];
         if (st != noErr || frames == 0) break;
     }
@@ -1264,8 +1479,7 @@ static char g_selfPath[1024];
 static void PatchImage(const struct mach_header *header, intptr_t slide) {
     Dl_info info;
     if (!header || header->magic != MH_MAGIC_64 || !dladdr(header, &info) || !info.dli_fname) return;
-    if ((!strstr(info.dli_fname, g_appDir) && !strstr(info.dli_fname, "FBSharedFramework")) ||
-        strcmp(info.dli_fname, g_selfPath) == 0 || strstr(info.dli_fname, "InstagramReverb")) return;
+    if ((!strstr(info.dli_fname, g_appDir) && !strstr(info.dli_fname, "FBSharedFramework")) || strcmp(info.dli_fname, g_selfPath) == 0 || strstr(info.dli_fname, "InstagramReverb")) return;
 
     uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
     for (uint32_t c = 0; c < header->ncmds; c++) {
@@ -1306,9 +1520,13 @@ static void AddGOTHook(void *real, void *repl) {
 // Called on the main thread (HUD); audio threads only read the g_dsp targets.
 // ============================================================================
 static NSString *const kEnabledKey = @"InstagramReverb.Enabled", *const kPitchKey = @"InstagramReverb.Pitch",
-                *const kWetKey = @"InstagramReverb.Wet", *const kRoomKey = @"InstagramReverb.Room",
+                *const kWetKey = @"InstagramReverb.Wet", *const kSpaceKey = @"InstagramReverb.Space",
+                *const kDecayKey = @"InstagramReverb.DecayRate",
+                *const kPreampKey = @"InstagramReverb.Preamp",
+                *const kIRPathKey = @"InstagramReverb.IRPath", *const kIRNameKey = @"InstagramReverb.IRName",
+                *const kIREnabledKey = @"InstagramReverb.IREnabled",
                 *const kPresetsKey = @"InstagramReverb.Presets", *const kPresetKey = @"InstagramReverb.Preset";
-static const float kDefaultPitch = -0.4f, kDefaultWet = 0.35f, kDefaultRoom = 0.65f;
+static const float kDefaultPitch = -0.4f, kDefaultWet = 0.35f, kDefaultSpace = 1.2f, kDefaultDecay = 100.0f, kDefaultPreamp = 0.0f;
 
 typedef struct {
     float eqFreq[INSTAGRAMREVERB_EQ_BANDS], eqGain[INSTAGRAMREVERB_EQ_BANDS];
@@ -1427,16 +1645,42 @@ float InstagramReverb_GetWet(void) {
     return g_dsp.targetWet;
 }
 
-void InstagramReverb_SetRoomSize(float roomSize) {
-    roomSize = ClampF(roomSize, 0.10f, 0.98f, kDefaultRoom);
+void InstagramReverb_SetSpace(float seconds) {
+    seconds = ClampF(seconds, 0.3f, 8.0f, kDefaultSpace);
     pthread_mutex_lock(&g_dsp.lock);
-    g_dsp.targetRoomSize = roomSize;
+    g_dsp.targetSpace = seconds;
     pthread_mutex_unlock(&g_dsp.lock);
-    [NSUserDefaults.standardUserDefaults setFloat:roomSize forKey:kRoomKey];
+    [NSUserDefaults.standardUserDefaults setFloat:seconds forKey:kSpaceKey];
 }
 
-float InstagramReverb_GetRoomSize(void) {
-    return g_dsp.targetRoomSize;
+float InstagramReverb_GetSpace(void) {
+    return g_dsp.targetSpace;
+}
+
+void InstagramReverb_SetDecayRate(float percent) {
+    percent = ClampF(percent, 25.0f, 400.0f, kDefaultDecay);
+    pthread_mutex_lock(&g_dsp.lock);
+    g_dsp.targetDecay = percent;
+    pthread_mutex_unlock(&g_dsp.lock);
+    [NSUserDefaults.standardUserDefaults setFloat:percent forKey:kDecayKey];
+}
+
+float InstagramReverb_GetDecayRate(void) {
+    return g_dsp.targetDecay;
+}
+
+void InstagramReverb_SetPreamp(float dB) {
+    dB = ClampF(dB, -12.0f, 12.0f, kDefaultPreamp);
+    float gain = powf(10.0f, dB / 20.0f);
+    pthread_mutex_lock(&g_dsp.lock);
+    g_dsp.targetPreampDB = dB;
+    g_dsp.targetPreampGain = gain;
+    pthread_mutex_unlock(&g_dsp.lock);
+    [NSUserDefaults.standardUserDefaults setFloat:dB forKey:kPreampKey];
+}
+
+float InstagramReverb_GetPreamp(void) {
+    return g_dsp.targetPreampDB;
 }
 
 void InstagramReverb_SetEQGain(int band, float dB) {
@@ -1497,7 +1741,7 @@ int InstagramReverb_GetPreset(void) {
     return g_preset;
 }
 
-// Pitch, reverb and room back to the defaults, processing on, and EQ preset 1 selected as it is saved: Reset never
+// Pitch, mix, space, decay and preamp back to defaults, processing on, and EQ preset 1 selected as saved: Reset never
 // erases a preset (the default EQ is flat, which is what every preset starts as and what Flat gives).
 void InstagramReverb_GetDSPLoad(double *percentOfOneCore, double *totalMs, int *liveStreams) {
     if (percentOfOneCore) *percentOfOneCore = 0.0;
@@ -1508,9 +1752,151 @@ void InstagramReverb_GetDSPLoad(double *percentOfOneCore, double *totalMs, int *
 void InstagramReverb_ResetDefaults(void) {
     InstagramReverb_SetPitch(kDefaultPitch);
     InstagramReverb_SetWetDry(kDefaultWet, 1.0f - kDefaultWet);
-    InstagramReverb_SetRoomSize(kDefaultRoom);
+    InstagramReverb_SetSpace(kDefaultSpace);
+    InstagramReverb_SetDecayRate(kDefaultDecay);
+    InstagramReverb_SetPreamp(kDefaultPreamp);
     InstagramReverb_SelectPreset(0);
     InstagramReverb_SetEnabled(true);
+}
+
+static NSString *IRStorageDir(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return docs ? [docs stringByAppendingPathComponent:@"InstagramReverb"] : nil;
+}
+
+bool InstagramReverb_ImportIR(NSString *sourcePath, NSString **errorOut) {
+    if (!sourcePath.length) {
+        if (errorOut) *errorOut = @"No file selected.";
+        return false;
+    }
+    char errBuf[256] = {0};
+    YTRImpulse testImp;
+    if (!YTRReadImpulse(sourcePath.fileSystemRepresentation, 48000.0, &testImp, errBuf, sizeof(errBuf))) {
+        if (errorOut) *errorOut = errBuf[0] ? @(errBuf) : @"Could not read impulse response.";
+        return false;
+    }
+
+    NSString *dir = IRStorageDir();
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *fsErr = nil;
+    if (!dir || ![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&fsErr]) {
+        YTRFreeImpulse(&testImp);
+        if (errorOut) *errorOut = fsErr.localizedDescription ?: @"Could not create IR folder.";
+        return false;
+    }
+    NSString *ext = sourcePath.pathExtension.lowercaseString;
+    if (!ext.length) ext = @"irs";
+    NSString *dest = [dir stringByAppendingPathComponent:[@"impulse." stringByAppendingString:ext]];
+    NSString *tmp = [dest stringByAppendingString:@".tmp"];
+    [fm removeItemAtPath:tmp error:nil];
+    if (![fm copyItemAtPath:sourcePath toPath:tmp error:&fsErr]) {
+        YTRFreeImpulse(&testImp);
+        if (errorOut) *errorOut = fsErr.localizedDescription ?: @"Could not copy impulse response.";
+        return false;
+    }
+    NSString *oldPath = nil;
+    pthread_mutex_lock(&g_irLock);
+    if (g_irPath[0]) oldPath = @(g_irPath);
+    pthread_mutex_unlock(&g_irLock);
+    [fm removeItemAtPath:dest error:nil];
+    if (![fm moveItemAtPath:tmp toPath:dest error:&fsErr]) {
+        [fm removeItemAtPath:tmp error:nil];
+        YTRFreeImpulse(&testImp);
+        if (errorOut) *errorOut = fsErr.localizedDescription ?: @"Could not save impulse response.";
+        return false;
+    }
+    if (oldPath && ![oldPath isEqualToString:dest]) [fm removeItemAtPath:oldPath error:nil];
+
+    NSString *displayName = sourcePath.lastPathComponent ?: @"Impulse";
+    const char *destRep = dest.fileSystemRepresentation ?: "";
+    pthread_mutex_lock(&g_irLock);
+    snprintf(g_irPath, sizeof(g_irPath), "%s", destRep);
+    g_irName = [displayName copy];
+    g_irLoadingPath[0] = '\0';
+    g_irLoadingRate = 0.0;
+    pthread_mutex_unlock(&g_irLock);
+    CacheDecodedImpulse(destRep, 48000.0, &testImp);
+
+    atomic_store(&g_irBlocks, 0);
+    atomic_store(&g_irPeakMilli, 0);
+    SetIRStatus("Imported (waiting for audio)");
+    atomic_store(&g_irEnabled, true);
+    atomic_fetch_add(&g_irGen, 1);
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setObject:dest forKey:kIRPathKey];
+    [d setObject:displayName forKey:kIRNameKey];
+    [d setBool:YES forKey:kIREnabledKey];
+    return true;
+}
+
+void InstagramReverb_ClearIR(void) {
+    NSString *oldPath = nil;
+    YTRSharedImpulse *toFree0 = NULL, *toFree1 = NULL;
+    pthread_mutex_lock(&g_irLock);
+    if (g_irPath[0]) oldPath = @(g_irPath);
+    g_irPath[0] = '\0';
+    g_irName = nil;
+    g_irLoadingPath[0] = '\0';
+    g_irLoadingRate = 0.0;
+    toFree0 = g_irCached[0]; g_irCached[0] = NULL;
+    toFree1 = g_irCached[1]; g_irCached[1] = NULL;
+    pthread_mutex_unlock(&g_irLock);
+    SharedImpulseRelease(toFree0);
+    SharedImpulseRelease(toFree1);
+    if (oldPath) [NSFileManager.defaultManager removeItemAtPath:oldPath error:nil];
+
+    atomic_store(&g_irBlocks, 0);
+    atomic_store(&g_irPeakMilli, 0);
+    SetIRStatus("No IR loaded");
+    atomic_store(&g_irEnabled, false);
+    atomic_fetch_add(&g_irGen, 1);
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d removeObjectForKey:kIRPathKey];
+    [d removeObjectForKey:kIRNameKey];
+    [d setBool:NO forKey:kIREnabledKey];
+}
+
+void InstagramReverb_SetIREnabled(bool enabled) {
+    char path[1024] = {0};
+    pthread_mutex_lock(&g_irLock);
+    memcpy(path, g_irPath, sizeof(path));
+    pthread_mutex_unlock(&g_irLock);
+
+    atomic_store(&g_irEnabled, enabled);
+    int gen = atomic_fetch_add(&g_irGen, 1) + 1;
+    if (!path[0]) {
+        SetIRStatus("No IR loaded");
+    } else if (enabled) {
+        SetIRStatus("Enabling IR...");
+        PreloadImpulseAsync(path, 48000.0, gen);
+    } else {
+        SetIRStatus("IR off");
+    }
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:kIREnabledKey];
+}
+
+bool InstagramReverb_IsIREnabled(void) {
+    return atomic_load(&g_irEnabled);
+}
+
+NSString *InstagramReverb_GetIRName(void) {
+    pthread_mutex_lock(&g_irLock);
+    NSString *name = [g_irName copy];
+    pthread_mutex_unlock(&g_irLock);
+    return name;
+}
+
+NSString *InstagramReverb_GetIRStatus(void) {
+    char buf[256];
+    pthread_mutex_lock(&g_irLock);
+    memcpy(buf, g_irStatus, sizeof(buf));
+    pthread_mutex_unlock(&g_irLock);
+    if (!strncmp(buf, "OK ", 3)) {
+        uint64_t blk = atomic_load(&g_irBlocks);
+        float pk = atomic_load(&g_irPeakMilli) / 1000.0f;
+        return [NSString stringWithFormat:@"%s · %llub · pk %.2f", buf, (unsigned long long)blk, pk];
+    }
+    return @(buf);
 }
 
 // ============================================================================
@@ -1520,22 +1906,41 @@ __attribute__((constructor)) static void InstagramReverbInit(void) {
     @autoreleasepool {
         memset(&g_dsp, 0, sizeof(g_dsp));
         pthread_mutex_init(&g_dsp.lock, NULL);
-        g_dsp.damping = 0.25f;
         InitHannTable();  // must precede any audio processing
         InitSincTable();
 
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-        [d registerDefaults:@{kEnabledKey: @YES}];
+        [d registerDefaults:@{kEnabledKey: @YES, kIREnabledKey: @YES}];
         InstagramReverb_SetPitch(NumberOr([d objectForKey:kPitchKey], kDefaultPitch));  // the setters clamp and re-save
         float wet = ClampF(NumberOr([d objectForKey:kWetKey], kDefaultWet), 0.0f, 1.0f, kDefaultWet);
         InstagramReverb_SetWetDry(wet, 1.0f - wet);
-        InstagramReverb_SetRoomSize(NumberOr([d objectForKey:kRoomKey], kDefaultRoom));
+        InstagramReverb_SetSpace(NumberOr([d objectForKey:kSpaceKey], kDefaultSpace));
+        InstagramReverb_SetDecayRate(NumberOr([d objectForKey:kDecayKey], kDefaultDecay));
+        InstagramReverb_SetPreamp(NumberOr([d objectForKey:kPreampKey], kDefaultPreamp));
         LoadPresets();
         ApplyPreset();
         SavePresets();  // keeps the repaired values
         InstagramReverb_SetEnabled([d boolForKey:kEnabledKey]);
+
+        // Restore saved impulse response (enabled by default on launch once imported).
+        NSString *irPath = [d stringForKey:kIRPathKey];
+        if (irPath.length && [NSFileManager.defaultManager fileExistsAtPath:irPath]) {
+            NSString *irName = [d stringForKey:kIRNameKey] ?: irPath.lastPathComponent;
+            const char *rep = irPath.fileSystemRepresentation ?: "";
+            pthread_mutex_lock(&g_irLock);
+            snprintf(g_irPath, sizeof(g_irPath), "%s", rep);
+            g_irName = [irName copy];
+            pthread_mutex_unlock(&g_irLock);
+            bool irOn = [d boolForKey:kIREnabledKey];
+            atomic_store(&g_irEnabled, irOn);
+            int gen = atomic_fetch_add(&g_irGen, 1) + 1;
+            if (irOn && rep[0]) PreloadImpulseAsync(rep, 48000.0, gen);
+        }
+
         // Start the smoothed values at their targets (no ramp from 0 on the first stream).
-        g_dsp.roomSize = g_dsp.targetRoomSize;
+        g_dsp.space = g_dsp.targetSpace;
+        g_dsp.decay = g_dsp.targetDecay;
+        g_dsp.preampGain = g_dsp.targetPreampGain;
         g_dsp.wet = g_dsp.targetWet;
         g_dsp.dry = g_dsp.targetDry;
         g_dsp.semitones = g_dsp.targetSemitones;
