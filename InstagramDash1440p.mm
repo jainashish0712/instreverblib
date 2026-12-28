@@ -853,10 +853,26 @@ static const char kDashTargetRepKey = 0;
 // FNFDashLiveRepresentation). Live/stitch content must not be force-overridden — FNF's live ABR
 // expects a quality-selection wrapper, and returning our raw representation crashes it with
 // "-[FNFDashLiveRepresentation selectedRepresentation]: unrecognized selector" (autopsy #4).
+static BOOL IsLiveObject(id obj) {
+    if (!obj) return NO;
+    const char *cls = object_getClassName(obj);
+    if (cls && strstr(cls, "Live") != NULL) return YES;
+    if ([obj respondsToSelector:@selector(selectedRepresentation)]) {
+        @try {
+            id inner = ((id (*)(id, SEL))objc_msgSend)(obj, @selector(selectedRepresentation));
+            if (inner && inner != obj) {
+                const char *innerCls = object_getClassName(inner);
+                if (innerCls && strstr(innerCls, "Live") != NULL) return YES;
+            }
+        } @catch (...) {}
+    }
+    return NO;
+}
+
 static BOOL ContainsLiveRepresentation(NSArray *reps) {
+    if (![reps isKindOfClass:[NSArray class]]) return NO;
     for (id r in reps) {
-        const char *cls = object_getClassName(r);
-        if (cls && strstr(cls, "Live") != NULL) return YES;
+        if (IsLiveObject(r)) return YES;
     }
     return NO;
 }
@@ -873,8 +889,18 @@ static BOOL ContainsLiveRepresentation(NSArray *reps) {
 // old ladder (e.g. 720p, before the 1080p rep arrived) must not stay locked, so a changed ladder re-picks.
 static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *origReps, BOOL isPrefetch, BOOL isSourceLadder) {
     if (!owner) return nil;
+    // Hands off live/stitch content (stories, live): forcing our raw rep crashes FNF's live ABR
+    // (-[FNFDashLiveRepresentation selectedRepresentation]: unrecognized selector). Let FNF handle it.
+    if (IsLiveObject(owner) || ContainsLiveRepresentation(origReps)) {
+        objc_setAssociatedObject(owner, &kDashTargetRepKey, nil, OBJC_ASSOCIATION_RETAIN);
+        return nil;
+    }
     InstagramDash1440pMode mode = InstagramDash1440p_GetMode();
     InstagramDashPlaylistCacheEntry *entry = objc_getAssociatedObject(owner, &kDashTargetRepKey);
+    if (entry && IsLiveObject(entry.targetRep)) {
+        objc_setAssociatedObject(owner, &kDashTargetRepKey, nil, OBJC_ASSOCIATION_RETAIN);
+        entry = nil;
+    }
     BOOL sameLadder = !isSourceLadder || ![origReps isKindOfClass:[NSArray class]] ||
                       origReps == entry.sourceReps || [origReps isEqualToArray:entry.sourceReps];
     // Keep an already-locked playlist sticky across manual mode toggles (e.g. Vid MAX -> Vid 1080)
@@ -885,11 +911,6 @@ static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *orig
     }
     if (!origReps || ![origReps isKindOfClass:[NSArray class]] || origReps.count == 0) {
         return entry;  // cannot (re)populate; return stale entry or nil
-    }
-    // Hands off live/stitch content (stories, live): forcing our raw rep crashes FNF's live ABR
-    // (-[FNFDashLiveRepresentation selectedRepresentation]: unrecognized selector). Let FNF handle it.
-    if (ContainsLiveRepresentation(origReps)) {
-        return nil;
     }
     id chosen = SelectTargetRepresentation(origReps, isPrefetch);  // the one scan per (owner, mode)
     if (!chosen) {
@@ -1006,7 +1027,7 @@ static id WrapOrUpdateSelectionMetadata(id originalSelection, id targetRep) {
         }
     }
 
-    return set ? originalSelection : targetRep;
+    return (set || isWrapper) ? originalSelection : targetRep;
 }
 
 static id HandleQualitySelection(id self, SEL _cmd, IMP origImp, const char *className) {
@@ -1017,7 +1038,7 @@ static id HandleQualitySelection(id self, SEL _cmd, IMP origImp, const char *cla
 
     DashLog(@"[%s] selectQuality invoked, standard result: %@", className, chosen);
 
-    if (!InstagramDash1440p_IsEnabled()) {
+    if (!InstagramDash1440p_IsEnabled() || IsLiveObject(self) || IsLiveObject(chosen)) {
         if (chosen) CacheRepresentationMetadata(chosen);
         return chosen;
     }
@@ -1069,6 +1090,10 @@ static id HandleQualitySelection(id self, SEL _cmd, IMP origImp, const char *cla
         if (ivar) {
             reps = (NSArray *)object_getIvar(self, ivar);
         }
+    }
+
+    if (ContainsLiveRepresentation(reps)) {
+        return chosen;
     }
 
     // Cellular ABR (<=1080): the ladder is already capped by the representationsForTrack hooks, so Instagram's
@@ -1132,7 +1157,9 @@ static id Hook_ABR_SelectQualitySeqIndices(id self, SEL _cmd, NSArray *represent
     DashLog(@"[FNFDashABRQualitySelector] _selectQualityFromRepresentations:sequenceIndices:... called with %lu reps", (unsigned long)representations.count);
     // Lowest-Quality locks too, so force the pick for every enabled mode here.
     if (InstagramDash1440p_IsEnabled() &&
-        representations && [representations isKindOfClass:[NSArray class]] && representations.count > 0) {
+        !IsLiveObject(self) &&
+        representations && [representations isKindOfClass:[NSArray class]] && representations.count > 0 &&
+        !ContainsLiveRepresentation(representations)) {
         // Prefer the playlist as cache owner (stable identity, shared with the getters' cache);
         // fall back to memoizing on the representations array itself.
         id owner = nil;
@@ -1143,10 +1170,12 @@ static id Hook_ABR_SelectQualitySeqIndices(id self, SEL _cmd, NSArray *represent
                 owner = pl;
             }
         }
-        if (!owner) owner = representations;
-        InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(owner, representations, NO, NO);
-        if (entry && entry.targetRep) {
-            return entry.targetRep;
+        if (!IsLiveObject(owner)) {
+            if (!owner) owner = representations;
+            InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(owner, representations, NO, NO);
+            if (entry && entry.targetRep && !IsLiveObject(entry.targetRep)) {
+                return entry.targetRep;
+            }
         }
     }
     if (orig_ABR_selectQualitySeqIndices) {
@@ -1234,10 +1263,11 @@ static id (*orig_playlist_defaultRepresentationForTrack)(id self, SEL _cmd, NSIn
 
 static id Hook_Playlist_DefaultRepresentationForTrack(id self, SEL _cmd, NSInteger track) {
     DashLog(@"[FNFDashPlaylist] defaultRepresentationForTrack:%ld invoked", (long)track);
-    if (track == 0 && InstagramDash1440p_IsEnabled()) {
+    if (track == 0 && InstagramDash1440p_IsEnabled() && !IsLiveObject(self)) {
         InstagramDash1440pMode curMode = InstagramDash1440p_GetMode();
         InstagramDashPlaylistCacheEntry *cached = objc_getAssociatedObject(self, &kDashTargetRepKey);
-        if (cached && cached.targetRep && (cached.mode == curMode || curMode != InstagramDash1440pMode_CellularABR1080)) {
+        if (cached && cached.targetRep && !IsLiveObject(cached.targetRep) &&
+            (cached.mode == curMode || curMode != InstagramDash1440pMode_CellularABR1080)) {
             return cached.targetRep;
         }
         NSArray *reps = nil;
@@ -1270,10 +1300,11 @@ static id Hook_Playlist_DefaultRepresentationForTrack(id self, SEL _cmd, NSInteg
 static void (*orig_playlist_setDefaultRepresentationTrack)(id self, SEL _cmd, id rep, NSInteger track) = NULL;
 
 static void Hook_Playlist_SetDefaultRepresentationTrack(id self, SEL _cmd, id rep, NSInteger track) {
-    if (track == 0 && InstagramDash1440p_IsEnabled()) {
+    if (track == 0 && InstagramDash1440p_IsEnabled() && !IsLiveObject(self) && !IsLiveObject(rep)) {
         InstagramDash1440pMode curMode = InstagramDash1440p_GetMode();
         InstagramDashPlaylistCacheEntry *cached = objc_getAssociatedObject(self, &kDashTargetRepKey);
-        if (cached && cached.targetRep && (cached.mode == curMode || curMode != InstagramDash1440pMode_CellularABR1080)) {
+        if (cached && cached.targetRep && !IsLiveObject(cached.targetRep) &&
+            (cached.mode == curMode || curMode != InstagramDash1440pMode_CellularABR1080)) {
             rep = cached.targetRep;
         } else {
             NSArray *reps = nil;
@@ -1493,7 +1524,7 @@ static id Hook_QualityProvider_VideoSelectedQualityRepresentation(id self, SEL _
     if (orig_qualityProvider_videoSelectedQualityRepresentation) {
         orig = orig_qualityProvider_videoSelectedQualityRepresentation(self, _cmd);
     }
-    if (!InstagramDash1440p_IsEnabled()) {
+    if (!InstagramDash1440p_IsEnabled() || IsLiveObject(self) || IsLiveObject(orig)) {
         return orig;
     }
 
@@ -1521,15 +1552,15 @@ static id Hook_QualityProvider_VideoSelectedQualityRepresentation(id self, SEL _
     if (!reps && [self respondsToSelector:@selector(playlist)]) {
         @try {
             id pl = [self valueForKey:@"playlist"];
-            if (pl && [pl respondsToSelector:@selector(representationsForTrack:)]) {
+            if (pl && !IsLiveObject(pl) && [pl respondsToSelector:@selector(representationsForTrack:)]) {
                 reps = ((NSArray *(*)(id, SEL, NSInteger))objc_msgSend)(pl, @selector(representationsForTrack:), 0);
             }
         } @catch (...) {}
     }
-    if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0) {
+    if (reps && [reps isKindOfClass:[NSArray class]] && reps.count > 0 && !ContainsLiveRepresentation(reps)) {
         id chosen = SelectTargetRepresentation(reps, NO);
         if (chosen) {
-            return chosen;
+            return WrapOrUpdateSelectionMetadata(orig, chosen);
         }
     }
     return orig;
@@ -1752,12 +1783,14 @@ void InstagramDash1440p_Init(void) {
             ApplyAllDash1440pSwizzles();
         }];
 
-        // Re-check real network on every foreground so Wi-Fi↔cellular switches take effect.
+        // Re-check real network on every foreground off the main thread so Wi-Fi↔cellular switches don't stall UI wake.
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                            object:nil
-                                                            queue:[NSOperationQueue mainQueue]
+                                                            queue:nil
                                                        usingBlock:^(NSNotification * _Nonnull note) {
-            InstagramDash1440p_RefreshNetwork();
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                InstagramDash1440p_RefreshNetwork();
+            });
         }];
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
