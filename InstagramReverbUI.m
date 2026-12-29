@@ -450,7 +450,12 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
         _titleLabel.userInteractionEnabled = NO;
         [self addSubview:_titleLabel];
 
-        [self addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)]];
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
+        lp.minimumPressDuration = 0.45;
+        [tap requireGestureRecognizerToFail:lp];
+        [self addGestureRecognizer:tap];
+        [self addGestureRecognizer:lp];
         [self addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)]];
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(onDashStateChanged:)
@@ -467,6 +472,16 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
 
 - (void)handleTap:(UITapGestureRecognizer *)gesture {
     InstagramDash1440p_CycleMode();
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    [self updateAppearance];
+}
+
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    InstagramDash1440pMode cur = InstagramDash1440p_GetMode();
+    InstagramDash1440p_SetMode(cur == InstagramDash1440pMode_MaxResolution
+        ? InstagramDash1440pMode_Disabled
+        : InstagramDash1440pMode_MaxResolution);
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
     [self updateAppearance];
 }
@@ -499,11 +514,14 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
         self.layer.borderColor = [UIColor colorWithWhite:0.6f alpha:0.45f].CGColor;
         self.statusDot.backgroundColor = [UIColor colorWithWhite:0.6f alpha:0.8f];
         self.titleLabel.textColor = [UIColor colorWithWhite:0.75f alpha:1.0f];
+    /*
     } else if (mode == InstagramDash1440pMode_CellularSpoof1080p) {
+        // [COMMENTED OUT FOR NOW]
         text = [NSString stringWithFormat:@"[CELL 1080p] %@: %@", quality, repId];
         self.layer.borderColor = [UIColor colorWithRed:1.0f green:(170.0f/255.0f) blue:0.0f alpha:0.90f].CGColor;
         self.statusDot.backgroundColor = [UIColor colorWithRed:1.0f green:(170.0f/255.0f) blue:0.0f alpha:1.0f];
         self.titleLabel.textColor = [UIColor whiteColor];
+    */
     } else if (mode == InstagramDash1440pMode_CellularLowStart) {
         text = [NSString stringWithFormat:@"[CELL LOW] %@: %@", quality, repId];
         self.layer.borderColor = [UIColor colorWithRed:(167.0f/255.0f) green:(139.0f/255.0f) blue:(250.0f/255.0f) alpha:0.90f].CGColor;
@@ -883,6 +901,7 @@ static NSString *FormatDataRate(double bytesPerSec) {
 @property (nonatomic, strong) UIButton *cleanCacheBtn;
 @property (nonatomic, strong) UIButton *badgesBtn;
 @property (nonatomic, strong) UIButton *storiesBtn;
+@property (nonatomic, assign) CFTimeInterval lastModeLongPressTime;
 @property (nonatomic, copy) void (^closeHandler)(void);
 @property (nonatomic, copy) void (^enabledChanged)(void);
 @property (nonatomic, copy) void (^importIRHandler)(void);
@@ -1119,6 +1138,10 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
         [_controlsScroll addSubview:_irStatusLabel];
 
         _modeBtn = [self actionButton:nil action:@selector(modeTapped) label:@"Video quality mode"];
+        _modeBtn.accessibilityHint = @"Tap to cycle modes; press and hold to switch Max and Off";
+        UILongPressGestureRecognizer *modeLP = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(modeLongPressed:)];
+        modeLP.minimumPressDuration = 0.45;
+        [_modeBtn addGestureRecognizer:modeLP];
         _resetBtn = [self actionButton:@"Reset" action:@selector(resetTapped) label:@"Reset"];
         _resetBtn.accessibilityHint = @"Pitch, mix, space, decay and preamp to defaults, processing on, EQ preset 1";
         _cleanCacheBtn = [self actionButton:@"Clean" action:@selector(cleanCacheTapped) label:@"Clean cache"];
@@ -1525,8 +1548,20 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 }
 
 - (void)modeTapped {
+    if (CACurrentMediaTime() - self.lastModeLongPressTime < 0.6) return;
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
     InstagramDash1440p_CycleMode();
+    [self updateModeButtonTitle];
+}
+
+- (void)modeLongPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    self.lastModeLongPressTime = CACurrentMediaTime();
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    InstagramDash1440pMode cur = InstagramDash1440p_GetMode();
+    InstagramDash1440p_SetMode(cur == InstagramDash1440pMode_MaxResolution
+        ? InstagramDash1440pMode_Disabled
+        : InstagramDash1440pMode_MaxResolution);
     [self updateModeButtonTitle];
 }
 
@@ -1535,7 +1570,7 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     NSString *title = @"Vid Off";
     switch (mode) {
         case InstagramDash1440pMode_MaxResolution:      title = @"Vid MAX";  break;
-        case InstagramDash1440pMode_CellularSpoof1080p: title = @"Vid 1080"; break;
+        // case InstagramDash1440pMode_CellularSpoof1080p: title = @"Vid 1080"; break; // [COMMENTED OUT FOR NOW]
         case InstagramDash1440pMode_CellularLowStart:   title = @"Vid LOW";  break;
         case InstagramDash1440pMode_CellularABR1080:    title = @"Vid ABR";  break;
         case InstagramDash1440pMode_Disabled:

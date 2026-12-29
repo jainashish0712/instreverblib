@@ -31,6 +31,9 @@ NSString * const kInstagramDash1440pStateDidChangeNotification = @"kInstagramDas
 // sets the real mode (Max on Wi-Fi/5G, Cellular-ABR on LTE) right after launch. Without the fallback loaded the
 // main enforces nothing on its own.
 static InstagramDash1440pMode g_dashMode = InstagramDash1440pMode_Disabled;
+// Bumped whenever g_dashMode changes so cached playlist entries re-evaluate immediately.
+static std::atomic<uint64_t> g_modeEpoch{1};
+static void ScheduleHotSwapActivePlayer(void);
 // Cached REAL (un-spoofed) network type. true = cellular. Refreshed at launch and on every foreground.
 // Still read for the Wi-Fi spoofer and the DASH log; mode selection no longer branches on it.
 static std::atomic<bool> g_isCellular{false};
@@ -120,7 +123,7 @@ InstagramDash1440pMode InstagramDash1440p_GetMode(void) {
 static BOOL ShouldSpoofWifi(void) {
     switch (InstagramDash1440p_GetMode()) {
         case InstagramDash1440pMode_MaxResolution:      return YES;                   // no limits: cellular looks like Wi-Fi
-        case InstagramDash1440pMode_CellularSpoof1080p: return YES;                   // its whole purpose
+        // case InstagramDash1440pMode_CellularSpoof1080p: return YES;                // [COMMENTED OUT FOR NOW]
         case InstagramDash1440pMode_CellularABR1080:    return YES;                   // keep 1440p OFFERED on LTE; the engine caps the ladder to <=1080
         case InstagramDash1440pMode_CellularLowStart:   return NO;                    // forces lowest rep anyway; no spoof
         case InstagramDash1440pMode_Disabled:
@@ -129,12 +132,18 @@ static BOOL ShouldSpoofWifi(void) {
 }
 
 void InstagramDash1440p_SetMode(InstagramDash1440pMode mode) {
-    if (mode < 0 || mode > InstagramDash1440pMode_CellularABR1080) {
+    if (mode < 0 || mode > InstagramDash1440pMode_CellularABR1080 ||
+        mode == InstagramDash1440pMode_CellularSpoof1080p) {
         mode = InstagramDash1440pMode_MaxResolution;
     }
     pthread_mutex_lock(&g_stateMutex);
+    BOOL changed = (g_dashMode != mode);
     g_dashMode = mode;
     pthread_mutex_unlock(&g_stateMutex);
+
+    if (changed) {
+        g_modeEpoch.fetch_add(1);
+    }
 
     [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)mode forKey:@"InstagramDash1440p_mode_v2"];
     [[NSUserDefaults standardUserDefaults] synchronize];
@@ -142,6 +151,9 @@ void InstagramDash1440p_SetMode(InstagramDash1440pMode mode) {
     InstagramWifiSpoofer_SetEnabled(ShouldSpoofWifi());  // per-mode + network aware
 
     DashLog(@"InstagramDash1440p Mode Changed: %ld (%@)", (long)mode, InstagramDash1440p_GetModeName(mode));
+    if (changed) {
+        ScheduleHotSwapActivePlayer();
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:kInstagramDash1440pStateDidChangeNotification object:nil];
     });
@@ -150,9 +162,23 @@ void InstagramDash1440p_SetMode(InstagramDash1440pMode mode) {
 InstagramDash1440pMode InstagramDash1440p_CycleMode(void) {
     pthread_mutex_lock(&g_stateMutex);
     InstagramDash1440pMode current = g_dashMode;
-    InstagramDash1440pMode next = (InstagramDash1440pMode)((current + 1) % 4);
+    // Commented out 2nd mode (CellularSpoof1080p): cycle Vid MAX -> Vid LOW -> Vid Off -> Vid MAX.
+    // InstagramDash1440pMode next = (InstagramDash1440pMode)((current + 1) % 4);
+    InstagramDash1440pMode next;
+    switch (current) {
+        case InstagramDash1440pMode_MaxResolution:    next = InstagramDash1440pMode_CellularLowStart; break;
+        // case InstagramDash1440pMode_CellularSpoof1080p:
+        case InstagramDash1440pMode_CellularLowStart: next = InstagramDash1440pMode_Disabled;         break;
+        case InstagramDash1440pMode_Disabled:
+        default:                                     next = InstagramDash1440pMode_MaxResolution;    break;
+    }
+    BOOL changed = (next != current);
     g_dashMode = next;
     pthread_mutex_unlock(&g_stateMutex);
+
+    if (changed) {
+        g_modeEpoch.fetch_add(1);
+    }
 
     [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)next forKey:@"InstagramDash1440p_mode_v2"];
     [[NSUserDefaults standardUserDefaults] synchronize];
@@ -160,6 +186,9 @@ InstagramDash1440pMode InstagramDash1440p_CycleMode(void) {
     InstagramWifiSpoofer_SetEnabled(ShouldSpoofWifi());  // per-mode + network aware
 
     DashLog(@"InstagramDash1440p Mode Cycled: %ld (%@)", (long)next, InstagramDash1440p_GetModeName(next));
+    if (changed) {
+        ScheduleHotSwapActivePlayer();
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:kInstagramDash1440pStateDidChangeNotification object:nil];
     });
@@ -170,8 +199,8 @@ NSString *InstagramDash1440p_GetModeName(InstagramDash1440pMode mode) {
     switch (mode) {
         case InstagramDash1440pMode_MaxResolution:
             return @"Max Resolution (1440p / 1080p, No 720p)";
-        case InstagramDash1440pMode_CellularSpoof1080p:
-            return @"Cellular Spoofed to Wi-Fi (1080p for All)";
+        // case InstagramDash1440pMode_CellularSpoof1080p:
+        //     return @"Cellular Spoofed to Wi-Fi (1080p for All)";
         case InstagramDash1440pMode_CellularLowStart:
             return @"Lowest Quality (Data Saver, All Networks)";
         case InstagramDash1440pMode_CellularABR1080:
@@ -189,7 +218,7 @@ BOOL InstagramDash1440p_IsEnabled(void) {
     switch (mode) {
         // Max: no limits, force 1440p/1080p on Wi-Fi AND cellular alike.
         case InstagramDash1440pMode_MaxResolution:      return YES;
-        case InstagramDash1440pMode_CellularSpoof1080p: return YES;
+        // case InstagramDash1440pMode_CellularSpoof1080p: return YES;
         // Cellular ABR: enabled so the representationsForTrack hooks engage and cap the ladder to <=1080.
         case InstagramDash1440pMode_CellularABR1080:    return YES;
         // Lowest-Quality lock (data saver): force the lowest rep on ALL networks (true opposite of Max).
@@ -795,11 +824,13 @@ static id SelectTargetRepresentation_impl(NSArray *representations, BOOL isPrefe
         // 1080p is fallback floor if reel only has 1080p max. Strictly NO 720p.
         chosen = rep1440p ?: rep1080p ?: repHighestUnder1440 ?: repHighest ?: representations.firstObject;
         DashLog(@"[Quality Selector] Mode 1 (Max Resolution): Chosen=%@", chosen);
+    /*
     } else if (mode == InstagramDash1440pMode_CellularSpoof1080p) {
-        // Mode 2: Cellular data spoofed to Wi-Fi to get 1080p reels for all!
+        // [COMMENTED OUT FOR NOW] Mode 2: Cellular data spoofed to Wi-Fi to get 1080p reels for all!
         // Capped at 1080p to prevent excessive cellular data usage, but strictly NO 720p.
         chosen = rep1080p ?: repHighestUnder1440 ?: rep1440p ?: representations.firstObject;
         DashLog(@"[Quality Selector] Mode 2 (Cellular Spoof 1080p): Chosen=%@", chosen);
+    */
     } else if (mode == InstagramDash1440pMode_CellularLowStart) {
         // Mode 3: LOCK the LOWEST rep (data saver) — stays low on every network, the opposite of Max.
         chosen = repLowest ?: representations.firstObject;
@@ -843,12 +874,25 @@ static const char kForcedRepKey = 0;
 
 @interface InstagramDashPlaylistCacheEntry : NSObject
 @property (nonatomic, assign) InstagramDash1440pMode mode;
+@property (nonatomic, assign) uint64_t modeEpoch;
 @property (nonatomic, strong) id targetRep;
 @property (nonatomic, strong) NSArray *representations;  // == @[ targetRep ]
 @property (nonatomic, strong) NSArray *sourceReps;       // the real ladder targetRep was chosen from
 @end
 @implementation InstagramDashPlaylistCacheEntry
 @end
+
+static void ClearForcedFlagsForEntry(InstagramDashPlaylistCacheEntry *entry) {
+    if (!entry) return;
+    if (entry.targetRep) {
+        objc_setAssociatedObject(entry.targetRep, &kForcedRepKey, nil, OBJC_ASSOCIATION_RETAIN);
+    }
+    for (id r in entry.representations) {
+        if (r) {
+            objc_setAssociatedObject(r, &kForcedRepKey, nil, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+}
 
 // YES if any element is a live DASH representation (class name contains "Live", e.g.
 // FNFDashLiveRepresentation). Live/stitch content must not be force-overridden — FNF's live ABR
@@ -879,15 +923,8 @@ static BOOL ContainsLiveRepresentation(NSArray *reps) {
 }
 
 // Returns the memoized entry for `owner` (a playlist or a representations array),
-// populating it from `origReps` on a miss. Never re-queries the owner — the caller
-// passes the representations it already fetched, so no new hooked message sends are
-// introduced (avoids the autopsy-#1 recursion). Thread-safe via associated objects:
-// a concurrent populate just recomputes the same result.
-// isSourceLadder: origReps is the playlist's REAL video ladder (only the _representationsForVideoTrack hook
-// passes YES; every other caller sees the already-collapsed @[target]). FNF changes that ladder after the
-// first pick: FNFDashPlaylistManager -manifestFetched: -> -[FNFDashPlaylist updateWithMediaPresentationDescription:
-// playbackTime:], plus removeRepresentationWithId:/disableRepresentationWithId: (IG 445). A pick made from the
-// old ladder (e.g. 720p, before the 1080p rep arrived) must not stay locked, so a changed ladder re-picks.
+// populating it from `origReps` (or preserved `entry.sourceReps`) on a miss or mode-epoch bump.
+// Never re-queries the owner — avoids autopsy-#1 recursion.
 static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *origReps, BOOL isPrefetch, BOOL isSourceLadder) {
     if (!owner) return nil;
     // Hands off live/stitch content (stories, live): forcing our raw rep crashes FNF's live ABR
@@ -897,49 +934,71 @@ static InstagramDashPlaylistCacheEntry *PlaylistCacheFor(id owner, NSArray *orig
         return nil;
     }
     InstagramDash1440pMode mode = InstagramDash1440p_GetMode();
+    uint64_t curEpoch = g_modeEpoch.load();
     InstagramDashPlaylistCacheEntry *entry = objc_getAssociatedObject(owner, &kDashTargetRepKey);
     if (entry && IsLiveObject(entry.targetRep)) {
+        ClearForcedFlagsForEntry(entry);
         objc_setAssociatedObject(owner, &kDashTargetRepKey, nil, OBJC_ASSOCIATION_RETAIN);
         entry = nil;
     }
-    // Never yank a locked rep mid-stream (even on manual toggle to Vid Off or ladder updates where targetRep still exists);
-    // new reels pick up the updated mode. AutoFallback's CellularABR1080 rescue still invalidates to un-stall playback.
-    if (entry && entry.targetRep && mode != InstagramDash1440pMode_CellularABR1080) {
+    if (entry && entry.targetRep && entry.modeEpoch == curEpoch && entry.mode == mode &&
+        mode != InstagramDash1440pMode_CellularABR1080) {
         if (!isSourceLadder || ![origReps isKindOfClass:[NSArray class]] ||
             origReps == entry.sourceReps || [origReps isEqualToArray:entry.sourceReps] ||
             [origReps containsObject:entry.targetRep]) {
             if (isSourceLadder && [origReps isKindOfClass:[NSArray class]] && origReps != entry.sourceReps) {
                 entry.sourceReps = origReps;
             }
-            return entry;  // cache hit
+            return entry;  // O(1) cache hit for current mode & epoch
         }
     }
+
+    // Preserve the full un-collapsed ladder across mode changes even if a hooked getter only surfaced 1 rep.
+    NSArray *ladder = nil;
+    if (isSourceLadder && [origReps isKindOfClass:[NSArray class]] && origReps.count > 0) {
+        ladder = origReps;
+    } else if ([origReps isKindOfClass:[NSArray class]] && origReps.count > 1) {
+        ladder = origReps;
+    } else if (entry && [entry.sourceReps isKindOfClass:[NSArray class]] && entry.sourceReps.count > 0) {
+        ladder = entry.sourceReps;
+    } else if ([origReps isKindOfClass:[NSArray class]] && origReps.count > 0) {
+        ladder = origReps;
+    }
+
     if (mode == InstagramDash1440pMode_Disabled) {
-        return entry;  // nil for new playlists in Vid Off; preserves already-started sticky entry if target vanished
+        if (entry) {
+            ClearForcedFlagsForEntry(entry);
+            objc_setAssociatedObject(owner, &kDashTargetRepKey, nil, OBJC_ASSOCIATION_RETAIN);
+        }
+        return nil;
     }
-    if (!origReps || ![origReps isKindOfClass:[NSArray class]] || origReps.count == 0) {
-        return entry;  // cannot (re)populate; return stale entry or nil
+    if (!ladder || ladder.count == 0) {
+        return entry;  // cannot (re)populate; return existing entry or nil
     }
-    id chosen = SelectTargetRepresentation(origReps, isPrefetch);  // the one scan per (owner, mode)
+    id chosen = SelectTargetRepresentation(ladder, isPrefetch);  // the one scan per (owner, mode, epoch)
     if (!chosen) {
         return entry;
     }
-    entry = [[InstagramDashPlaylistCacheEntry alloc] init];
-    entry.mode = mode;
-    entry.targetRep = chosen;
+    if (entry) {
+        ClearForcedFlagsForEntry(entry);
+    }
+    InstagramDashPlaylistCacheEntry *nextEntry = [[InstagramDashPlaylistCacheEntry alloc] init];
+    nextEntry.mode = mode;
+    nextEntry.modeEpoch = curEpoch;
+    nextEntry.targetRep = chosen;
     objc_setAssociatedObject(chosen, &kForcedRepKey, @YES, OBJC_ASSOCIATION_RETAIN);
     if (mode == InstagramDash1440pMode_CellularABR1080) {
-        NSArray *capped = RepsAtMost1080(origReps);   // multi-rep <=1080 ladder → Instagram ABR adapts within it
-        entry.representations = (capped.count > 0) ? capped : @[ chosen ];
-        for (id r in entry.representations) {
+        NSArray *capped = RepsAtMost1080(ladder);   // multi-rep <=1080 ladder → Instagram ABR adapts within it
+        nextEntry.representations = (capped.count > 0) ? capped : @[ chosen ];
+        for (id r in nextEntry.representations) {
             objc_setAssociatedObject(r, &kForcedRepKey, @YES, OBJC_ASSOCIATION_RETAIN);
         }
     } else {
-        entry.representations = @[ chosen ];           // quality lock (single rep)
+        nextEntry.representations = @[ chosen ];     // quality lock (single rep)
     }
-    entry.sourceReps = origReps;
-    objc_setAssociatedObject(owner, &kDashTargetRepKey, entry, OBJC_ASSOCIATION_RETAIN);
-    return entry;
+    nextEntry.sourceReps = ladder;
+    objc_setAssociatedObject(owner, &kDashTargetRepKey, nextEntry, OBJC_ASSOCIATION_RETAIN);
+    return nextEntry;
 }
 
 // ============================================================================
@@ -1167,8 +1226,7 @@ static id (*orig_ABR_selectQualitySeqIndices)(id self, SEL _cmd, NSArray *repres
 
 static id Hook_ABR_SelectQualitySeqIndices(id self, SEL _cmd, NSArray *representations, std::vector<int> seqIndices, double bandwidth) {
     DashLog(@"[FNFDashABRQualitySelector] _selectQualityFromRepresentations:sequenceIndices:... called with %lu reps", (unsigned long)representations.count);
-    // Check PlaylistCacheFor even when mode just flipped to Disabled (Vid Off): active playlists keep their
-    // sticky rep until the next reel; brand-new playlists in Disabled get nil and fall through to orig.
+    NSArray *fallbackLadder = nil;
     if (!IsLiveObject(self) &&
         representations && [representations isKindOfClass:[NSArray class]] && representations.count > 0 &&
         !ContainsLiveRepresentation(representations)) {
@@ -1183,16 +1241,22 @@ static id Hook_ABR_SelectQualitySeqIndices(id self, SEL _cmd, NSArray *represent
         }
         if (!IsLiveObject(owner)) {
             if (!owner) owner = representations;
+            InstagramDashPlaylistCacheEntry *prev = objc_getAssociatedObject(owner, &kDashTargetRepKey);
+            if (prev && [prev.sourceReps isKindOfClass:[NSArray class]] && prev.sourceReps.count > 1) {
+                fallbackLadder = prev.sourceReps;
+            }
             InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(owner, representations, NO, NO);
             if (entry && entry.targetRep && !IsLiveObject(entry.targetRep)) {
                 return entry.targetRep;
             }
         }
     }
+    NSArray *abrInput = ([representations isKindOfClass:[NSArray class]] && representations.count == 1 && fallbackLadder)
+        ? fallbackLadder : representations;
     if (orig_ABR_selectQualitySeqIndices) {
-        return orig_ABR_selectQualitySeqIndices(self, _cmd, representations, seqIndices, bandwidth);
+        return orig_ABR_selectQualitySeqIndices(self, _cmd, abrInput, seqIndices, bandwidth);
     }
-    return representations.firstObject;
+    return abrInput.firstObject;
 }
 
 // Hook for FNFDashPlayerSizePruner
@@ -1214,13 +1278,22 @@ static NSArray * Hook_Playlist_RepresentationsForTrack(id self, SEL _cmd, NSInte
     if (orig_playlist_representationsForTrack) {
         origReps = orig_playlist_representationsForTrack(self, _cmd, track);
     }
-    if (track != 0 || !origReps || ![origReps isKindOfClass:[NSArray class]] || origReps.count <= 1) {
+    if (track != 0 || !origReps || ![origReps isKindOfClass:[NSArray class]]) {
+        return origReps;
+    }
+    InstagramDashPlaylistCacheEntry *cached = objc_getAssociatedObject(self, &kDashTargetRepKey);
+    NSArray *cachedSource = (cached && [cached.sourceReps isKindOfClass:[NSArray class]] && cached.sourceReps.count > 1)
+        ? cached.sourceReps : nil;
+    if (origReps.count <= 1 && !cachedSource) {
         return origReps;
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO, NO);
     if (entry && entry.representations) {
         return entry.representations;
+    }
+    if (origReps.count <= 1 && cachedSource) {
+        return cachedSource;
     }
     return origReps;
 }
@@ -1233,13 +1306,22 @@ static NSArray * Hook_Playlist_AllRepresentationsForTrack(id self, SEL _cmd, NSI
     if (orig_playlist_allRepresentationsForTrack) {
         origReps = orig_playlist_allRepresentationsForTrack(self, _cmd, track);
     }
-    if (track != 0 || !origReps || ![origReps isKindOfClass:[NSArray class]] || origReps.count <= 1) {
+    if (track != 0 || !origReps || ![origReps isKindOfClass:[NSArray class]]) {
+        return origReps;
+    }
+    InstagramDashPlaylistCacheEntry *cached = objc_getAssociatedObject(self, &kDashTargetRepKey);
+    NSArray *cachedSource = (cached && [cached.sourceReps isKindOfClass:[NSArray class]] && cached.sourceReps.count > 1)
+        ? cached.sourceReps : nil;
+    if (origReps.count <= 1 && !cachedSource) {
         return origReps;
     }
 
     InstagramDashPlaylistCacheEntry *entry = PlaylistCacheFor(self, origReps, NO, NO);
     if (entry && entry.representations) {
         return entry.representations;
+    }
+    if (origReps.count <= 1 && cachedSource) {
+        return cachedSource;
     }
     return origReps;
 }
@@ -1270,13 +1352,22 @@ static id Hook_Playlist_DefaultRepresentationForTrack(id self, SEL _cmd, NSInteg
     DashLog(@"[FNFDashPlaylist] defaultRepresentationForTrack:%ld invoked", (long)track);
     if (track == 0 && !IsLiveObject(self)) {
         InstagramDash1440pMode curMode = InstagramDash1440p_GetMode();
+        uint64_t curEpoch = g_modeEpoch.load();
         InstagramDashPlaylistCacheEntry *cached = objc_getAssociatedObject(self, &kDashTargetRepKey);
-        if (cached && cached.targetRep && !IsLiveObject(cached.targetRep) && curMode != InstagramDash1440pMode_CellularABR1080) {
+        if (cached && cached.targetRep && !IsLiveObject(cached.targetRep) &&
+            cached.modeEpoch == curEpoch && cached.mode == curMode &&
+            curMode != InstagramDash1440pMode_CellularABR1080) {
             return cached.targetRep;
         }
-        if (InstagramDash1440p_IsEnabled()) {
-            NSArray *reps = nil;
-            if ([self respondsToSelector:@selector(representationsForTrack:)]) {
+        if (curMode == InstagramDash1440pMode_Disabled) {
+            if (cached) {
+                ClearForcedFlagsForEntry(cached);
+                objc_setAssociatedObject(self, &kDashTargetRepKey, nil, OBJC_ASSOCIATION_RETAIN);
+            }
+        } else {
+            NSArray *reps = (cached && [cached.sourceReps isKindOfClass:[NSArray class]] && cached.sourceReps.count > 0)
+                ? cached.sourceReps : nil;
+            if (!reps && [self respondsToSelector:@selector(representationsForTrack:)]) {
                 reps = ((NSArray *(*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(representationsForTrack:), 0);
             }
             if ((!reps || reps.count == 0) && [self respondsToSelector:@selector(allRepresentationsForTrack:)]) {
@@ -1306,12 +1397,21 @@ static void (*orig_playlist_setDefaultRepresentationTrack)(id self, SEL _cmd, id
 static void Hook_Playlist_SetDefaultRepresentationTrack(id self, SEL _cmd, id rep, NSInteger track) {
     if (track == 0 && !IsLiveObject(self) && !IsLiveObject(rep)) {
         InstagramDash1440pMode curMode = InstagramDash1440p_GetMode();
+        uint64_t curEpoch = g_modeEpoch.load();
         InstagramDashPlaylistCacheEntry *cached = objc_getAssociatedObject(self, &kDashTargetRepKey);
-        if (cached && cached.targetRep && !IsLiveObject(cached.targetRep) && curMode != InstagramDash1440pMode_CellularABR1080) {
+        if (cached && cached.targetRep && !IsLiveObject(cached.targetRep) &&
+            cached.modeEpoch == curEpoch && cached.mode == curMode &&
+            curMode != InstagramDash1440pMode_CellularABR1080) {
             rep = cached.targetRep;
-        } else if (InstagramDash1440p_IsEnabled()) {
-            NSArray *reps = nil;
-            if ([self respondsToSelector:@selector(representationsForTrack:)]) {
+        } else if (curMode == InstagramDash1440pMode_Disabled) {
+            if (cached) {
+                ClearForcedFlagsForEntry(cached);
+                objc_setAssociatedObject(self, &kDashTargetRepKey, nil, OBJC_ASSOCIATION_RETAIN);
+            }
+        } else {
+            NSArray *reps = (cached && [cached.sourceReps isKindOfClass:[NSArray class]] && cached.sourceReps.count > 0)
+                ? cached.sourceReps : nil;
+            if (!reps && [self respondsToSelector:@selector(representationsForTrack:)]) {
                 reps = ((NSArray *(*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(representationsForTrack:), 0);
             }
             if ((!reps || reps.count == 0) && [self respondsToSelector:@selector(allRepresentationsForTrack:)]) {
@@ -1543,9 +1643,11 @@ static id Hook_QualityProvider_VideoSelectedQualityRepresentation(id self, SEL _
         if (mode == InstagramDash1440pMode_MaxResolution && IsRepresentation1440p(sz.width, sz.height, repId, tag, qLabel, bw, desc)) {
             return orig;
         }
+        /*
         if (mode == InstagramDash1440pMode_CellularSpoof1080p && IsRepresentation1080p(sz.width, sz.height, repId, tag, qLabel, desc)) {
             return orig;
         }
+        */
     }
 
     NSArray *reps = nil;
@@ -1597,6 +1699,339 @@ static void Hook_FNFVideoPlayer_PlayWithReason(id self, SEL _cmd, NSInteger reas
         orig_FNFVideoPlayer_playWithReason(self, _cmd, reason, callsite);
     }
     UpdateActivePlaybackTelemetryFromPlayer(self, nil, nil);
+}
+
+// ============================================================================
+// Hot-Swap Active Reel on Mode Change (Type-Encoding Verified, Coalesced)
+// ============================================================================
+
+static void NormalizeObjCEncoding(const char *enc, char *out, size_t cap) {
+    if (!enc || !out || cap == 0) return;
+    size_t j = 0;
+    int braceDepth = 0;
+    for (const char *p = enc; *p && j + 1 < cap; ++p) {
+        if (*p == '{') {
+            braceDepth++;
+            out[j++] = '{';
+            // Normalize named structs like {CMTime=qiIq} -> {?=qiIq}
+            const char *eq = NULL;
+            for (const char *q = p + 1; *q && *q != '}' && *q != '{'; ++q) {
+                if (*q == '=') { eq = q; break; }
+            }
+            if (eq && j + 2 < cap) {
+                out[j++] = '?';
+                out[j++] = '=';
+                p = eq;
+            }
+            continue;
+        }
+        if (*p == '}') {
+            if (braceDepth > 0) braceDepth--;
+            out[j++] = '}';
+            continue;
+        }
+        if (braceDepth == 0 && *p >= '0' && *p <= '9') {
+            continue;  // strip stack/register offsets outside struct bodies
+        }
+        out[j++] = *p;
+    }
+    out[j] = '\0';
+}
+
+static BOOL MethodEncodingMatches(id target, SEL sel, const char *expectedNormEnc) {
+    if (!target || !sel || !expectedNormEnc) return NO;
+    Method m = class_getInstanceMethod(object_getClass(target), sel);
+    if (!m) return NO;
+    const char *raw = method_getTypeEncoding(m);
+    if (!raw) return NO;
+    char norm[128];
+    NormalizeObjCEncoding(raw, norm, sizeof(norm));
+    return strcmp(norm, expectedNormEnc) == 0;
+}
+
+static const char *NormalizedCMTimeEncoding(void) {
+    static char s_cmNorm[64] = {0};
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NormalizeObjCEncoding(@encode(CMTime), s_cmNorm, sizeof(s_cmNorm));
+    });
+    return s_cmNorm;
+}
+
+static BOOL ShouldWalkIvarObject(id obj, Class uiViewCls, Class caLayerCls) {
+    if (!obj) return NO;
+    const char *clsName = object_getClassName(obj);
+    if (!clsName) return NO;
+    if (strncmp(clsName, "FNF", 3) != 0 && strncmp(clsName, "IG", 2) != 0) return NO;
+    if (uiViewCls && [obj isKindOfClass:uiViewCls]) return NO;
+    if (caLayerCls && [obj isKindOfClass:caLayerCls]) return NO;
+    return YES;
+}
+
+static id FindDashPlaylistDFS(id obj, Class plCls, Class uiViewCls, Class caLayerCls,
+                              int depth, std::vector<const void *> &visited) {
+    if (!obj || depth > 3) return nil;
+    const void *ptr = (__bridge const void *)obj;
+    for (const void *seen : visited) {
+        if (seen == ptr) return nil;
+    }
+    visited.push_back(ptr);
+
+    if (plCls && [obj isKindOfClass:plCls]) {
+        return obj;
+    }
+    if ([obj respondsToSelector:@selector(representationsForTrack:)] &&
+        [obj respondsToSelector:@selector(defaultRepresentationForTrack:)]) {
+        return obj;
+    }
+    if (depth == 3) return nil;
+
+    for (Class c = object_getClass(obj); c && c != [NSObject class]; c = class_getSuperclass(c)) {
+        const char *cName = class_getName(c);
+        if (!cName || (strncmp(cName, "FNF", 3) != 0 && strncmp(cName, "IG", 2) != 0)) break;
+
+        unsigned int ivarCount = 0;
+        Ivar *ivars = class_copyIvarList(c, &ivarCount);
+        if (!ivars) continue;
+        for (unsigned int i = 0; i < ivarCount; ++i) {
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!type || type[0] != '@') continue;
+            const char *name = ivar_getName(ivars[i]);
+            if (name && (strstr(name, "delegate") || strstr(name, "Delegate") ||
+                         strstr(name, "observer") || strstr(name, "Observer") ||
+                         strstr(name, "logger")   || strstr(name, "Logger")   ||
+                         strstr(name, "announcer")|| strstr(name, "Announcer"))) {
+                continue;
+            }
+            id child = object_getIvar(obj, ivars[i]);
+            if (!child) continue;
+            if (plCls && [child isKindOfClass:plCls]) {
+                free(ivars);
+                return child;
+            }
+            if (ShouldWalkIvarObject(child, uiViewCls, caLayerCls)) {
+                id found = FindDashPlaylistDFS(child, plCls, uiViewCls, caLayerCls, depth + 1, visited);
+                if (found) {
+                    free(ivars);
+                    return found;
+                }
+            }
+        }
+        free(ivars);
+    }
+    return nil;
+}
+
+static id FindDashPlaylistForPlayer(id player) {
+    if (!player) return nil;
+    Class plCls = objc_getClass("FNFDashPlaylist");
+    Class uiViewCls = objc_getClass("UIView");
+    Class caLayerCls = objc_getClass("CALayer");
+    std::vector<const void *> visited;
+    visited.reserve(32);
+    return FindDashPlaylistDFS(player, plCls, uiViewCls, caLayerCls, 0, visited);
+}
+
+static double ReadPlayerCurrentTime(id player, BOOL *outOk) {
+    if (outOk) *outOk = NO;
+    if (!player) return 0.0;
+    SEL sel = @selector(currentTime);
+    if (MethodEncodingMatches(player, sel, "d@:")) {
+        double t = ((double (*)(id, SEL))objc_msgSend)(player, sel);
+        if (isfinite(t) && t >= 0.0) {
+            if (outOk) *outOk = YES;
+            return t;
+        }
+        return 0.0;
+    }
+    if (MethodEncodingMatches(player, sel, "f@:")) {
+        float t = ((float (*)(id, SEL))objc_msgSend)(player, sel);
+        if (isfinite(t) && t >= 0.0f) {
+            if (outOk) *outOk = YES;
+            return (double)t;
+        }
+        return 0.0;
+    }
+    char cmRetEnc[80];
+    snprintf(cmRetEnc, sizeof(cmRetEnc), "%s@:", NormalizedCMTimeEncoding());
+    if (MethodEncodingMatches(player, sel, cmRetEnc)) {
+        CMTime ct = ((CMTime (*)(id, SEL))objc_msgSend)(player, sel);
+        if (CMTIME_IS_NUMERIC(ct)) {
+            double t = CMTimeGetSeconds(ct);
+            if (isfinite(t) && t >= 0.0) {
+                if (outOk) *outOk = YES;
+                return t;
+            }
+        }
+    }
+    return 0.0;
+}
+
+static BOOL SeekPlayerToTime(id player, double seconds) {
+    if (!player || !isfinite(seconds) || seconds < 0.0) return NO;
+    const char *cm = NormalizedCMTimeEncoding();
+    char sig1[96], sig2[96], sig3[160], sig4[128];
+
+    SEL seek1 = @selector(seekToTime:);
+    if (MethodEncodingMatches(player, seek1, "v@:d")) {
+        ((void (*)(id, SEL, double))objc_msgSend)(player, seek1, seconds);
+        return YES;
+    }
+    snprintf(sig1, sizeof(sig1), "v@:%s", cm);
+    snprintf(sig2, sizeof(sig2), "B@:%s", cm);
+    if (MethodEncodingMatches(player, seek1, sig1)) {
+        ((void (*)(id, SEL, CMTime))objc_msgSend)(player, seek1, CMTimeMakeWithSeconds(seconds, 600));
+        return YES;
+    }
+    if (MethodEncodingMatches(player, seek1, sig2)) {
+        ((BOOL (*)(id, SEL, CMTime))objc_msgSend)(player, seek1, CMTimeMakeWithSeconds(seconds, 600));
+        return YES;
+    }
+
+    SEL seekTol = @selector(seekToTime:toleranceBefore:toleranceAfter:);
+    if (MethodEncodingMatches(player, seekTol, "v@:ddd")) {
+        ((void (*)(id, SEL, double, double, double))objc_msgSend)(player, seekTol, seconds, 0.25, 0.25);
+        return YES;
+    }
+    snprintf(sig3, sizeof(sig3), "v@:%s%s%s", cm, cm, cm);
+    if (MethodEncodingMatches(player, seekTol, sig3)) {
+        CMTime tol = CMTimeMakeWithSeconds(0.25, 600);
+        ((void (*)(id, SEL, CMTime, CMTime, CMTime))objc_msgSend)(player, seekTol,
+            CMTimeMakeWithSeconds(seconds, 600), tol, tol);
+        return YES;
+    }
+
+    SEL seekComp = @selector(seekToTime:completionHandler:);
+    if (MethodEncodingMatches(player, seekComp, "v@:d@?")) {
+        ((void (*)(id, SEL, double, id))objc_msgSend)(player, seekComp, seconds, nil);
+        return YES;
+    }
+    snprintf(sig4, sizeof(sig4), "v@:%s@?", cm);
+    if (MethodEncodingMatches(player, seekComp, sig4)) {
+        ((void (*)(id, SEL, CMTime, id))objc_msgSend)(player, seekComp, CMTimeMakeWithSeconds(seconds, 600), nil);
+        return YES;
+    }
+    return NO;
+}
+
+static void HotSwapActivePlayer(void) {
+    static BOOL s_hotSwapping = NO;
+    if (s_hotSwapping) return;
+
+    __strong id player = nil;
+    pthread_mutex_lock(&g_playerMutex);
+    player = g_activePlayingPlayer;
+    pthread_mutex_unlock(&g_playerMutex);
+
+    if (!player || IsLiveObject(player)) return;
+
+    // Only hot-swap if the player's videoView is actually visible on screen
+    if ([player respondsToSelector:@selector(videoView)]) {
+        @try {
+            UIView *vv = ((UIView *(*)(id, SEL))objc_msgSend)(player, @selector(videoView));
+            if (!vv || ![vv isKindOfClass:[UIView class]] || vv.window == nil || vv.hidden || vv.alpha <= 0.01f) {
+                return;
+            }
+        } @catch (...) {}
+    }
+
+    s_hotSwapping = YES;
+    @try {
+        id playlist = FindDashPlaylistForPlayer(player);
+        InstagramDash1440pMode curMode = InstagramDash1440p_GetMode();
+
+        if (playlist && !IsLiveObject(playlist)) {
+            InstagramDashPlaylistCacheEntry *oldEntry = objc_getAssociatedObject(playlist, &kDashTargetRepKey);
+            id oldRep = oldEntry.targetRep;
+            InstagramDash1440pMode oldMode = oldEntry.mode;
+
+            NSArray *ladder = (oldEntry && [oldEntry.sourceReps isKindOfClass:[NSArray class]] && oldEntry.sourceReps.count > 0)
+                ? oldEntry.sourceReps : nil;
+            if (!ladder && orig_playlist_representationsForVideoTrack) {
+                ladder = orig_playlist_representationsForVideoTrack(playlist, @selector(_representationsForVideoTrack));
+            }
+
+            InstagramDashPlaylistCacheEntry *newEntry = PlaylistCacheFor(playlist, ladder, NO, YES);
+            // If switching between two locked modes resolves to the exact same rep (e.g. 1080p-only reel MAX -> 1080),
+            // avoid reloading playback unnecessarily.
+            if (oldEntry && newEntry && oldRep && newEntry.targetRep == oldRep &&
+                oldMode != InstagramDash1440pMode_CellularABR1080 &&
+                curMode != InstagramDash1440pMode_CellularABR1080) {
+                UpdateActivePlaybackTelemetryFromPlayer(player, nil, nil);
+                return;
+            }
+
+            if (newEntry && newEntry.targetRep && orig_playlist_setDefaultRepresentationTrack) {
+                orig_playlist_setDefaultRepresentationTrack(playlist, @selector(setDefaultRepresentation:track:), newEntry.targetRep, 0);
+            } else if (curMode == InstagramDash1440pMode_Disabled) {
+                SEL updateDef = @selector(updateDefaultRepresentationForTrack:);
+                if (MethodEncodingMatches(playlist, updateDef, "v@:q")) {
+                    ((void (*)(id, SEL, NSInteger))objc_msgSend)(playlist, updateDef, 0);
+                } else if (orig_playlist_setDefaultRepresentationTrack && ladder.count > 0) {
+                    orig_playlist_setDefaultRepresentationTrack(playlist, @selector(setDefaultRepresentation:track:), ladder.firstObject, 0);
+                }
+            }
+        }
+
+        BOOL wasPlaying = NO;
+        if (MethodEncodingMatches(player, @selector(isPlaying), "B@:") ||
+            MethodEncodingMatches(player, @selector(isPlaying), "c@:")) {
+            wasPlaying = ((BOOL (*)(id, SEL))objc_msgSend)(player, @selector(isPlaying));
+        }
+
+        BOOL hasTime = NO;
+        double savedTime = ReadPlayerCurrentTime(player, &hasTime);
+
+        if (wasPlaying) {
+            SEL pauseReasonSel = @selector(pauseWithReason:);
+            SEL pauseSel = @selector(pause);
+            if (MethodEncodingMatches(player, pauseReasonSel, "v@:q")) {
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(player, pauseReasonSel, 0);
+            } else if (MethodEncodingMatches(player, pauseSel, "v@:")) {
+                ((void (*)(id, SEL))objc_msgSend)(player, pauseSel);
+            }
+        }
+
+        SEL prepSel = @selector(prepareToPlay);
+        if (MethodEncodingMatches(player, prepSel, "v@:")) {
+            ((void (*)(id, SEL))objc_msgSend)(player, prepSel);
+        }
+
+        if (hasTime && savedTime > 0.5) {
+            SeekPlayerToTime(player, savedTime);
+        }
+
+        if (wasPlaying) {
+            SEL playReasonSel = @selector(playWithReason:callsiteContext:);
+            SEL playSel = @selector(play);
+            if (MethodEncodingMatches(player, playReasonSel, "v@:q@")) {
+                ((void (*)(id, SEL, NSInteger, id))objc_msgSend)(player, playReasonSel, 0, nil);
+            } else if (MethodEncodingMatches(player, playSel, "v@:")) {
+                ((void (*)(id, SEL))objc_msgSend)(player, playSel);
+            }
+        }
+
+        __weak id weakPlayer = player;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong id strongPlayer = weakPlayer;
+            if (strongPlayer) {
+                UpdateActivePlaybackTelemetryFromPlayer(strongPlayer, nil, nil);
+            }
+        });
+    } @catch (...) {
+    } @finally {
+        s_hotSwapping = NO;
+    }
+}
+
+static void ScheduleHotSwapActivePlayer(void) {
+    uint64_t scheduledEpoch = g_modeEpoch.load();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (g_modeEpoch.load() != scheduledEpoch) {
+            return;  // superseded by a newer tap in rapid cycling
+        }
+        HotSwapActivePlayer();
+    });
 }
 
 // ============================================================================

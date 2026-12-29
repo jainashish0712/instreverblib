@@ -1,4 +1,4 @@
-# GEMINI.md — Handoff, Binary-Verified Review & CPU Plan
+# GEMINI.md — Handoff, Binary-Verified Review, CPU Plan & Full Session Dossier
 
 > **Purpose**: Lets Gemini pick up where the previous session left off. Read `CLAUDE.md` first
 > for the full dossier (FNF/DASH internals, prior autopsies, user-request history). **This file
@@ -6,13 +6,10 @@
 > real `FBSharedFramework` binary was analyzed. Where this file and `CLAUDE.md` disagree, trust the
 > **binary-verified** facts here and treat `CLAUDE.md §4C` ("current state") as aspirational, not actual.
 
-- **Last updated**: 2026-11-27 (binary-verification + CPU-plan pass)
-- **Git branch**: `1440p-stable-19thnov` (main/PR branch is `dev`)
-- **Primary files**: `InstagramDash1440p.mm` (1,678 lines), `InstagramDash1440p.h` — read in full.
-- **USER'S CURRENT GOAL (the only one that matters right now)**: *the tweak uses too much CPU.*
-  They want 1440p / highest-bitrate-1080p enforced **so Instagram's own network requests are that by
-  default**, instead of the tweak doing heavy work to convert after the fact. Outcome must stay
-  **exactly** as today; only CPU should drop. See §6 for the verdict + plan.
+- **Last updated**: 2026-12-29 (v9 — Touch-freeze provenance, YTReverb Geode/IR/Preamp port, v8 active hot-swap, v9 2nd-mode skip & long-press Max↔Off)
+- **Git branch**: **`ytreverb-clone`** (`origin/ytreverb-clone`, explicit user instruction to keep pushing all conversation changes to this branch; prior historical base was `1440p-stable-19thnov` / `dev`).
+- **Primary files**: `InstagramDash1440p.mm` (~2,230 lines), `InstagramDash1440p.h`, `InstagramReverb.h/.m`, `InstagramReverbConvolver.h/.m`, `InstagramReverbGeode.h/.mm`, `geode/*`, `InstagramReverbUI.h/.m`, `InstagramWifiSpoofer.h/.m`.
+- **CURRENT STATE**: Builds cleanly directly on Linux via `clang-18` (`arm64-apple-ios14.0`, `iPhoneOS16.5.sdk`) + `ld64.lld` (`17 deps`, `HAS_TLV = False`). See **§11** below for the complete 2026-12-27 → 2026-12-29 record.
 
 ---
 
@@ -387,3 +384,37 @@ method + XML pruning. The user's low-CPU approach is sound and mostly already im
 **memoizing the one bound hot-path hook** and **removing the redundant XML layer** — same visual outcome, less work.
 Two correctness questions (ABR return-type, recursion direction) remain unverified and need a method-list/disasm pass,
 but neither blocks the CPU goal. No code changed this session.
+
+---
+
+## 11. Complete Session Update (2026-12-27 → 2026-12-29, Branch `ytreverb-clone`, v1–v9)
+
+### 11a. Standing Build, Git & LiveContainer Rules
+- **Active branch going forward:** **`ytreverb-clone`** (`origin/ytreverb-clone`). Always push future work from this session there when asked to push. Keep the default "never run `git`/`npm`/`tsc`/`eslint` unprompted" and "zero `.py` files in repo" rules.
+- **On-server Linux → iOS arm64 builds:** Compiled directly with `clang-18 -target arm64-apple-ios14.0 -isysroot <iPhoneOS16.5.sdk> -fobjc-arc -Wall -O2` (`-std=c++17` for `.mm`, no ARC on `fishhook.c`) and linked with `ld64.lld -dylib -arch arm64 -platform_version ios 14.0.0 16.5 -no_fixup_chains -adhoc_codesign -install_name "@rpath/<Name>.dylib"` (`17 deps`, `HAS_TLV = False`, verified by `tools/check-dylib.py`).
+- **iOS LiveContainer overwrite bug:** Replacing a `.dylib` with the **same filename** fails silently on iOS Files / LiveContainer (keeps loading the stale binary). Always bump the delivered `.dylib` filename & `-install_name` (`InstagramReverb_vN.dylib`).
+
+### 11b. Touch-Freeze, Spinner, Crash & Battery/Log Cleanups
+- **`Vid MAX → Vid 1080` endless spinner (`e88f9ff`):** Fixed mid-stream loader stall, removed the 2nd `UIWindow`, removed `__thread` TLV, and stripped all disk logging (`InstagramTouchDiag.log`, `InstagramBattery.log`, `Instagram1440p.log` writes).
+- **Touch / Quick-Swipe (<300ms) Freeze Proven (`TouchDiagOnly_BT.dylib`):**
+  - Captured 10 `InstagramTouchDiag.log` runs (`8abd2f78` through `685d71d0`). With zero `InstagramReverb` hooks/views loaded, `TouchDiagOnly_BT.dylib` caught `110–115ms` `SEND_EVENT` stalls inside `UIKitCore+0x5ecaac` → `CAHighFPS 5.dylib:highfps_sendEvent:` → `UIKitCore:-[UIWindow sendEvent:]` → iOS 27 `Gestures+0x19bf8` → `libswiftCore.dylib` (`Hasher._seed`, `swift_allocObject`, `swift_getObjectType`). Even without `CAHighFPS 5.dylib` (`7c6e855d`), stock `UIKitCore` + `Gestures` stalled `98–105ms`. Neither `InstagramReverb` nor `IGFormat.dylib` appeared on any stack.
+  - Kept the clean single-window passthrough overlay (`InstagramReverbOverlayContainerView` in `findHostKeyWindowInScene:`), reverted all speculative touch workarounds (`1609bab`), and deleted all temporary `IGTouchDiag` threads/hooks/logs.
+- **Live / Stories Crash Fixed (`InstagramReverb_LiveFix.dylib`):**
+  - Fixed `-[FNFDashLiveRepresentation selectedRepresentation]: unrecognized selector` (`FNFStitchABRCreateDefaultConfig` → `FoANSDataFromProvider`) via `IsLiveObject()` and `ContainsLiveRepresentation()` guards in `InstagramDash1440p.mm` (returns `nil` from `PlaylistCacheFor` and lets FNF handle live/stitch natively).
+
+### 11c. Full `YTReverb` Merge (`8b01ba7`, `a888ef8`, `v5`–`v7`)
+- Cloned `ytplus-dylibs` (`feat/ytreverb-geode-ir-preamp`, commit `735e7cf`) into `instreverblib` while retaining **all Instagram audio hooks & UI controls**:
+  - **Audio (`InstagramReverb.m`, `InstagramReverbConvolver.h/.m`, `InstagramReverbGeode.h/.mm`, `geode/*`):** Geode reverb (`Space` `0.3–8.0 s` def `1.2 s`, `Decay` `25–400%` def `100%`), parallel Accelerate/vDSP IR convolver (off-audio-thread IR preload, `IR On/Off`, `Import .irs`, `✕` Clear, `1.0s` status timer), `Preamp` (`+0..+12 dB`), `0.98` lookahead limiter, 16-band `IGRevEQStrip`, plus **PATH 5 (`FNFCoreAudioWrapper` + `MyAudioQueueNewOutput` FNF partitioning + `FBSharedFramework` `PatchImage`)**, `AudioQueue`, `AVPlayerItem`, `AVSampleBufferAudioRenderer`, and `AudioUnit`.
+  - **UI (`InstagramReverbUI.h/.m`):** Restored 5 bottom buttons (`_modeBtn`, `_resetBtn`, `_cleanCacheBtn`, `_badgesBtn`, `_storiesBtn`, `32.40 pt` each in `190×401.5 pt` HUD inside landscape `IGRevScrollView`), fixed `showHUD` `CGAffineTransformIdentity` reopen inflation, restored `InstagramDash1440pPill` + `InstagramPerfHUDPill` + `InstagramCacheCleaner_*`, with `InstagramReverb_badgesHidden = @YES` & `InstagramReverb_storiesMax = @YES` defaults.
+  - **Verified host DSP check (`v7`):** Geode `Space` `0.4s` vs `6.0s` `+31.74 dB`, `Decay` `25%` vs `400%` `+39.31 dB`, post-reset silence `< 1e-10`.
+
+### 11d. Mid-Reel Hot-Swap (`v8`) & 2nd-Mode Skip + Long-Press (`v9`, HEAD)
+- **`v6` (`a888ef8`) → `v8` (hot-swap):**
+  - Replaced sticky playlist lock with `static std::atomic<uint64_t> g_modeEpoch{1}` + `entry.modeEpoch`.
+  - `PlaylistCacheFor` preserves `entry.sourceReps`, recomputes from full ladder on epoch/mode changes, and clears `kForcedRepKey` + `kDashTargetRepKey` via `ClearForcedFlagsForEntry` in `Disabled` (`Vid Off`); playlist getters & `Hook_ABR_SelectQualitySeqIndices` rescue `cached.sourceReps` if a 1-rep collapsed array appears during `Vid Off`.
+  - Added `FindDashPlaylistForPlayer` (bounded `@`-ivar DFS), `NormalizeObjCEncoding` + `MethodEncodingMatches`, `ReadPlayerCurrentTime`, `SeekPlayerToTime`, `HotSwapActivePlayer()` (`@finally` resets `s_hotSwapping`), and `150ms`-coalesced `ScheduleHotSwapActivePlayer()`. Reload is skipped if two locked modes pick the same `targetRep`.
+- **`v9` (current HEAD):**
+  - **Commented out 2nd mode (`InstagramDash1440pMode_CellularSpoof1080p`, `"Vid 1080"`)** across `InstagramDash1440p.h`, `InstagramDash1440p.mm` (`CycleMode` cycles **`Vid MAX (0) → Vid LOW (2) → Vid Off (3) → Vid MAX (0)`**; `SetMode` remaps `1` to `MaxResolution`), and `InstagramReverbUI.m` (pill & HUD titles). Enum values `0..4` kept intact for `Instagram1440pAutoFallback.m`.
+  - **Added `0.45s` press-and-hold (`UILongPressGestureRecognizer`)** on both HUD `_modeBtn` (`modeLongPressed:`) and floating `InstagramDash1440pPill` (`handleLongPress:`) to switch directly **`MaxResolution ↔ Disabled` (`1440p Max ↔ Off`)**, guarded against tap double-fire (`lastModeLongPressTime` / `[tap requireGestureRecognizerToFail:lp]`).
+  - **Built & checked (`v9`):** `InstagramReverb_v9.dylib` (`399,632` B, SHA-256 `c66da2e7e88a58c1dc5f19855838056ebed0ccadda0fbe68159814e09237f389`, `17 deps`, `HAS_TLV = False`, `V9_MODE_CHECK_OK`). Still **UNKNOWN until on-device test**: whether `IGFNFVideoPlayer`'s `prepareToPlay` + `seekToTime:` preserves exact mid-reel timestamp without re-stalling across VP9 ↔ H.264 switches.
+
