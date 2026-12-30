@@ -208,6 +208,65 @@ static void SwizzleBandwidthEstimators(void) {
     }
 }
 
+static void TuneSessionConfiguration(NSURLSessionConfiguration *cfg) {
+    if (!cfg || ![cfg isKindOfClass:[NSURLSessionConfiguration class]] || !InstagramWifiSpoofer_IsActive()) {
+        return;
+    }
+    cfg.allowsExpensiveNetworkAccess = YES;
+    cfg.allowsConstrainedNetworkAccess = YES;
+    cfg.waitsForConnectivity = NO;
+    if (cfg.HTTPMaximumConnectionsPerHost < 10) {
+        cfg.HTTPMaximumConnectionsPerHost = 10;
+    }
+    if (cfg.networkServiceType == NSURLNetworkServiceTypeDefault) {
+        cfg.networkServiceType = NSURLNetworkServiceTypeResponsiveData;
+    }
+}
+
+static id (*orig_defaultSessionConfig)(id, SEL) = NULL;
+static id Hook_DefaultSessionConfig(id self, SEL _cmd) {
+    id cfg = orig_defaultSessionConfig ? orig_defaultSessionConfig(self, _cmd) : nil;
+    TuneSessionConfiguration(cfg);
+    return cfg;
+}
+
+static id (*orig_ephemeralSessionConfig)(id, SEL) = NULL;
+static id Hook_EphemeralSessionConfig(id self, SEL _cmd) {
+    id cfg = orig_ephemeralSessionConfig ? orig_ephemeralSessionConfig(self, _cmd) : nil;
+    TuneSessionConfiguration(cfg);
+    return cfg;
+}
+
+static id (*orig_sessionWithConfig)(id, SEL, NSURLSessionConfiguration *) = NULL;
+static id Hook_SessionWithConfig(id self, SEL _cmd, NSURLSessionConfiguration *cfg) {
+    TuneSessionConfiguration(cfg);
+    return orig_sessionWithConfig ? orig_sessionWithConfig(self, _cmd, cfg) : nil;
+}
+
+static id (*orig_sessionWithConfigDelegate)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *) = NULL;
+static id Hook_SessionWithConfigDelegate(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id delegate, NSOperationQueue *queue) {
+    TuneSessionConfiguration(cfg);
+    return orig_sessionWithConfigDelegate ? orig_sessionWithConfigDelegate(self, _cmd, cfg, delegate, queue) : nil;
+}
+
+static void SwizzleNSURLSession(void) {
+    static BOOL s_done = NO;  // idempotent: swizzle once
+    if (s_done) return;
+    Class cfgCls = objc_getClass("NSURLSessionConfiguration");
+    Class sesCls = objc_getClass("NSURLSession");
+    if (!cfgCls || !sesCls) return;
+    s_done = YES;
+
+    SafeSwizzleMethod(cfgCls, sel_registerName("defaultSessionConfiguration"),
+                      (IMP)Hook_DefaultSessionConfig, (IMP *)&orig_defaultSessionConfig, YES, "@@:");
+    SafeSwizzleMethod(cfgCls, sel_registerName("ephemeralSessionConfiguration"),
+                      (IMP)Hook_EphemeralSessionConfig, (IMP *)&orig_ephemeralSessionConfig, YES, "@@:");
+    SafeSwizzleMethod(sesCls, sel_registerName("sessionWithConfiguration:"),
+                      (IMP)Hook_SessionWithConfig, (IMP *)&orig_sessionWithConfig, YES, "@@:@");
+    SafeSwizzleMethod(sesCls, sel_registerName("sessionWithConfiguration:delegate:delegateQueue:"),
+                      (IMP)Hook_SessionWithConfigDelegate, (IMP *)&orig_sessionWithConfigDelegate, YES, "@@:@@@");
+}
+
 // Idempotent: each Swizzle* function hooks its class once and then returns immediately. This matters
 // because ImageLoadedCallback runs this for EVERY image dyld loads (hundreds at launch, dozens when the
 // keyboard/text-prediction stack lazily loads on first typing). Previously every pass re-ran ~160
@@ -221,6 +280,7 @@ static void ApplyAllObjCSwizzles(void) {
     SwizzleFBReachabilityAnnouncer();
     SwizzleMETANetworkReachabilityMonitor();
     SwizzleBandwidthEstimators();
+    SwizzleNSURLSession();
 
     pthread_mutex_unlock(&s_swizzleMutex);
 }
