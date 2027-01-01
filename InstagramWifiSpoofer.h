@@ -36,6 +36,9 @@ BOOL InstagramWifiSpoofer_IsCellularData(void);
 // Raw getifaddrs accessing true system network interfaces
 int InstagramWifiSpoofer_GetRawIfAddrs(struct ifaddrs **ifap);
 
+// In-memory CDN session metrics (fbcdn.net / cdninstagram.com)
+void InstagramWifiSpoofer_GetNetMetrics(long long *cdnReqs, double *avgTtfbMs, double *avgConnMs, double *avgMbps, long long *h3Count, long long *otherCount);
+
 #ifdef __cplusplus
 }
 #endif

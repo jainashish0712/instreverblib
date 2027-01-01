@@ -243,9 +243,147 @@ static id Hook_SessionWithConfig(id self, SEL _cmd, NSURLSessionConfiguration *c
     return orig_sessionWithConfig ? orig_sessionWithConfig(self, _cmd, cfg) : nil;
 }
 
+static pthread_mutex_t s_cdnMetricsMutex = PTHREAD_MUTEX_INITIALIZER;
+static long long s_cdnReqs = 0;
+static double s_cdnTtfbMsSum = 0.0;
+static double s_cdnConnMsSum = 0.0;
+static double s_cdnMbpsSum = 0.0;
+static long long s_cdnMbpsCount = 0;
+static long long s_cdnH3Count = 0;
+static long long s_cdnOtherCount = 0;
+
+static void RecordTaskMetrics(NSURLSessionTaskMetrics *metrics) {
+    if (!metrics) return;
+    NSArray<NSURLSessionTaskTransactionMetrics *> *txs = metrics.transactionMetrics;
+    if (!txs.count) return;
+
+    long long reqs = 0, mbpsCnt = 0, h3 = 0, other = 0;
+    double ttfbSum = 0.0, connSum = 0.0, mbpsSum = 0.0;
+
+    for (NSURLSessionTaskTransactionMetrics *tx in txs) {
+        if (tx.resourceFetchType != NSURLSessionTaskMetricsResourceFetchTypeNetworkLoad) continue;
+        NSString *host = tx.request.URL.host.lowercaseString;
+        if (!host || (![host containsString:@"fbcdn.net"] && ![host containsString:@"cdninstagram.com"])) {
+            continue;
+        }
+        reqs++;
+
+        if (tx.requestStartDate && tx.responseStartDate) {
+            double ttfb = [tx.responseStartDate timeIntervalSinceDate:tx.requestStartDate] * 1000.0;
+            if (ttfb >= 0.0 && ttfb < 600000.0) ttfbSum += ttfb;
+        }
+
+        NSDate *connStart = tx.domainLookupStartDate ?: tx.connectStartDate;
+        NSDate *connEnd = tx.connectEndDate ?: tx.secureConnectionEndDate;
+        if (connStart && connEnd) {
+            double conn = [connEnd timeIntervalSinceDate:connStart] * 1000.0;
+            if (conn >= 0.0 && conn < 600000.0) connSum += conn;
+        }
+
+        int64_t bodyBytes = tx.countOfResponseBodyBytesReceived;
+        if (bodyBytes > 32768 && tx.responseStartDate && tx.responseEndDate) {
+            double sec = [tx.responseEndDate timeIntervalSinceDate:tx.responseStartDate];
+            if (sec > 0.001 && sec < 600.0) {
+                mbpsSum += ((double)bodyBytes * 8.0) / (sec * 1000000.0);
+                mbpsCnt++;
+            }
+        }
+
+        NSString *proto = tx.networkProtocolName.lowercaseString;
+        if (proto && [proto hasPrefix:@"h3"]) {
+            h3++;
+        } else {
+            other++;
+        }
+    }
+
+    if (reqs == 0) return;
+    pthread_mutex_lock(&s_cdnMetricsMutex);
+    s_cdnReqs += reqs;
+    s_cdnTtfbMsSum += ttfbSum;
+    s_cdnConnMsSum += connSum;
+    s_cdnMbpsSum += mbpsSum;
+    s_cdnMbpsCount += mbpsCnt;
+    s_cdnH3Count += h3;
+    s_cdnOtherCount += other;
+    pthread_mutex_unlock(&s_cdnMetricsMutex);
+}
+
+void InstagramWifiSpoofer_GetNetMetrics(long long *cdnReqs, double *avgTtfbMs, double *avgConnMs, double *avgMbps, long long *h3Count, long long *otherCount) {
+    pthread_mutex_lock(&s_cdnMetricsMutex);
+    long long r = s_cdnReqs;
+    if (cdnReqs) *cdnReqs = r;
+    if (avgTtfbMs) *avgTtfbMs = r > 0 ? (s_cdnTtfbMsSum / (double)r) : 0.0;
+    if (avgConnMs) *avgConnMs = r > 0 ? (s_cdnConnMsSum / (double)r) : 0.0;
+    if (avgMbps) *avgMbps = s_cdnMbpsCount > 0 ? (s_cdnMbpsSum / (double)s_cdnMbpsCount) : 0.0;
+    if (h3Count) *h3Count = s_cdnH3Count;
+    if (otherCount) *otherCount = s_cdnOtherCount;
+    pthread_mutex_unlock(&s_cdnMetricsMutex);
+}
+
+static pthread_mutex_t s_delegateHookMutex = PTHREAD_MUTEX_INITIALIZER;
+static CFMutableDictionaryRef s_origMetricsByClass = NULL;
+static CFMutableSetRef s_hookedMetricsClasses = NULL;
+
+static void Hook_DidFinishCollectingMetrics(id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSURLSessionTaskMetrics *metrics) {
+    RecordTaskMetrics(metrics);
+
+    IMP orig = NULL;
+    pthread_mutex_lock(&s_delegateHookMutex);
+    if (s_origMetricsByClass) {
+        for (Class c = object_getClass(self); c; c = class_getSuperclass(c)) {
+            const void *found = CFDictionaryGetValue(s_origMetricsByClass, (__bridge const void *)c);
+            if (found) {
+                orig = (IMP)found;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&s_delegateHookMutex);
+
+    if (orig) {
+        ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSURLSessionTaskMetrics *))orig)(self, _cmd, session, task, metrics);
+    }
+}
+
+static void EnsureDelegateCollectsMetrics(id delegate) {
+    if (!delegate) return;
+    Class cls = object_getClass(delegate);
+    if (!cls) return;
+
+    pthread_mutex_lock(&s_delegateHookMutex);
+    if (!s_origMetricsByClass) {
+        s_origMetricsByClass = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, NULL, NULL);
+    }
+    if (!s_hookedMetricsClasses) {
+        s_hookedMetricsClasses = CFSetCreateMutable(kCFAllocatorDefault, 0, NULL);
+    }
+    if (CFSetContainsValue(s_hookedMetricsClasses, (__bridge const void *)cls)) {
+        pthread_mutex_unlock(&s_delegateHookMutex);
+        return;
+    }
+
+    SEL sel = @selector(URLSession:task:didFinishCollectingMetrics:);
+    Method m = class_getInstanceMethod(cls, sel);
+    IMP curImp = m ? method_getImplementation(m) : NULL;
+    if (curImp != (IMP)Hook_DidFinishCollectingMetrics) {
+        IMP orig = curImp;
+        const char *types = m ? method_getTypeEncoding(m) : "v@:@@@";
+        if (!class_addMethod(cls, sel, (IMP)Hook_DidFinishCollectingMetrics, types)) {
+            orig = method_setImplementation(m, (IMP)Hook_DidFinishCollectingMetrics);
+        }
+        if (orig && orig != (IMP)Hook_DidFinishCollectingMetrics) {
+            CFDictionarySetValue(s_origMetricsByClass, (__bridge const void *)cls, (const void *)orig);
+        }
+    }
+    CFSetAddValue(s_hookedMetricsClasses, (__bridge const void *)cls);
+    pthread_mutex_unlock(&s_delegateHookMutex);
+}
+
 static id (*orig_sessionWithConfigDelegate)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *) = NULL;
 static id Hook_SessionWithConfigDelegate(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id delegate, NSOperationQueue *queue) {
     TuneSessionConfiguration(cfg);
+    EnsureDelegateCollectsMetrics(delegate);
     return orig_sessionWithConfigDelegate ? orig_sessionWithConfigDelegate(self, _cmd, cfg, delegate, queue) : nil;
 }
 

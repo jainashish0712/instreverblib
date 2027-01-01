@@ -11,6 +11,7 @@
 #import <net/if.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import "InstagramReverb.h"
 #import "InstagramReverbUI.h"
 #import "InstagramDash1440p.h"
@@ -18,6 +19,7 @@
 
 #define ACCENT_COLOR [UIColor colorWithRed:(29.0f / 255.0f) green:(185.0f / 255.0f) blue:(84.0f / 255.0f) alpha:1.0f]
 static NSString *const kButtonCenterKey = @"InstagramReverb.ButtonCenter";
+static NSString *const kRefreshButtonCenterKey = @"InstagramReverb.RefreshButtonCenter_v2";
 static NSString *const kBadgesHiddenKey = @"InstagramReverb_badgesHidden";
 static NSString *const kStoriesMaxKey = @"InstagramReverb_storiesMax";
 
@@ -144,27 +146,54 @@ static UIViewController *AppTopViewController(void) {
 @interface IGRevFloatingButton : UIView
 @property (nonatomic, strong) UIImageView *iconView;
 @property (nonatomic, strong) UILabel *label;
+@property (nonatomic, copy) NSString *centerDefaultsKey;
+@property (nonatomic, assign) BOOL tracksReverbEnabled;
 @property (nonatomic, copy) void (^tapHandler)(void);
+- (instancetype)initWithFrame:(CGRect)frame
+                   symbolName:(NSString *)symbolName
+                 fallbackText:(NSString *)fallbackText
+           accessibilityLabel:(NSString *)a11yLabel
+                    centerKey:(NSString *)centerKey
+          tracksReverbEnabled:(BOOL)tracksReverbEnabled;
 - (void)refreshAppearance;
+- (void)playResetSpin;
 @end
 
 @implementation IGRevFloatingButton
 
 - (instancetype)initWithFrame:(CGRect)frame {
+    return [self initWithFrame:frame
+                    symbolName:@"slider.horizontal.3"
+                  fallbackText:@"≡"
+            accessibilityLabel:@"Reverb and pitch"
+                     centerKey:kButtonCenterKey
+           tracksReverbEnabled:YES];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+                   symbolName:(NSString *)symbolName
+                 fallbackText:(NSString *)fallbackText
+           accessibilityLabel:(NSString *)a11yLabel
+                    centerKey:(NSString *)centerKey
+          tracksReverbEnabled:(BOOL)tracksReverbEnabled {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.85f];
+        _centerDefaultsKey = [centerKey copy] ?: kButtonCenterKey;
+        _tracksReverbEnabled = tracksReverbEnabled;
+
+        self.backgroundColor = [UIColor colorWithWhite:0.0f alpha:(tracksReverbEnabled ? 0.85f : 0.92f)];
         self.layer.cornerRadius = frame.size.width / 2.0f;
         self.layer.masksToBounds = YES;
-        self.layer.borderWidth = 0.75f;
-        self.accessibilityLabel = @"Reverb and pitch";
+        self.layer.borderWidth = tracksReverbEnabled ? 0.75f : 1.25f;
+        self.accessibilityLabel = a11yLabel;
         self.isAccessibilityElement = YES;
         self.accessibilityTraits = UIAccessibilityTraitButton;
 
         UIImage *sym = nil;
         if (@available(iOS 14.0, *)) {
-            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:10.0f weight:UIImageSymbolWeightSemibold];
-            sym = [[UIImage systemImageNamed:@"slider.horizontal.3" withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+            CGFloat pt = (frame.size.width >= 26.0f) ? 13.0f : 10.0f;
+            UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:pt weight:UIImageSymbolWeightBold];
+            sym = [[UIImage systemImageNamed:symbolName withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         }
         if (sym) {
             _iconView = [[UIImageView alloc] initWithFrame:self.bounds];
@@ -176,9 +205,9 @@ static UIViewController *AppTopViewController(void) {
             [self addSubview:_iconView];
         } else {
             _label = [[UILabel alloc] initWithFrame:self.bounds];
-            _label.text = @"≡";
+            _label.text = fallbackText;
             _label.textColor = [UIColor whiteColor];
-            _label.font = [UIFont systemFontOfSize:11.0f weight:UIFontWeightBold];
+            _label.font = [UIFont systemFontOfSize:(frame.size.width >= 26.0f ? 14.0f : 11.0f) weight:UIFontWeightBold];
             _label.textAlignment = NSTextAlignmentCenter;
             _label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             _label.userInteractionEnabled = NO;
@@ -192,12 +221,25 @@ static UIViewController *AppTopViewController(void) {
     return self;
 }
 
-- (void)refreshAppearance {  // bright white ring = processing on, dim grey ring = off
-    BOOL on = InstagramReverb_IsEnabled();
+- (void)refreshAppearance {  // bright white ring = processing on (or action button), dim grey ring = off
+    BOOL on = self.tracksReverbEnabled ? InstagramReverb_IsEnabled() : YES;
     self.layer.borderColor = [UIColor colorWithWhite:(on ? 1.0f : 0.45f) alpha:(on ? 0.85f : 0.55f)].CGColor;
     if (_iconView) _iconView.alpha = on ? 1.0f : 0.65f;
     if (_label) _label.alpha = on ? 1.0f : 0.65f;
-    self.accessibilityValue = on ? @"On" : @"Off";
+    if (self.tracksReverbEnabled) {
+        self.accessibilityValue = on ? @"On" : @"Off";
+    }
+}
+
+- (void)playResetSpin {
+    UIView *target = _iconView ?: _label;
+    if (!target) return;
+    CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+    spin.fromValue = @0.0;
+    spin.toValue = @(M_PI * 2.0);
+    spin.duration = 0.28;
+    spin.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [target.layer addAnimation:spin forKey:@"igrev_resetSpin"];
 }
 
 - (void)handleTap:(UITapGestureRecognizer *)tap {
@@ -213,7 +255,7 @@ static UIViewController *AppTopViewController(void) {
                                   UIEdgeInsetsMake(40, 8, 40, 8));
         [pan setTranslation:CGPointZero inView:superview];
     } else if (pan.state == UIGestureRecognizerStateEnded) {
-        [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(self.center) forKey:kButtonCenterKey];
+        [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(self.center) forKey:(self.centerDefaultsKey ?: kButtonCenterKey)];
     }
 }
 
@@ -521,14 +563,16 @@ void InstagramCacheCleaner_StartAutonomousMaintenance(void) {
         self.layer.borderColor = [UIColor colorWithWhite:0.50f alpha:0.45f].CGColor;
         self.statusDot.backgroundColor = [UIColor colorWithWhite:0.55f alpha:0.80f];
         self.titleLabel.textColor = [UIColor colorWithWhite:0.70f alpha:1.0f];
-    /*
     } else if (mode == InstagramDash1440pMode_CellularSpoof1080p) {
-        // [COMMENTED OUT FOR NOW]
         text = [NSString stringWithFormat:@"[CELL 1080p] %@: %@", quality, repId];
         self.layer.borderColor = [UIColor colorWithWhite:0.85f alpha:0.75f].CGColor;
         self.statusDot.backgroundColor = [UIColor whiteColor];
         self.titleLabel.textColor = [UIColor whiteColor];
-    */
+    } else if (mode == InstagramDash1440pMode_Cellular1440p) {
+        text = [NSString stringWithFormat:@"[CELL 1440] %@: %@", quality, repId];
+        self.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.85f].CGColor;
+        self.statusDot.backgroundColor = [UIColor whiteColor];
+        self.titleLabel.textColor = [UIColor whiteColor];
     } else if (mode == InstagramDash1440pMode_CellularLowStart) {
         text = [NSString stringWithFormat:@"[CELL LOW] %@: %@", quality, repId];
         self.layer.borderColor = [UIColor colorWithWhite:0.85f alpha:0.75f].CGColor;
@@ -574,6 +618,7 @@ typedef struct {
 @property (nonatomic, assign) PerfNetStats lastNetStats;
 @property (nonatomic, assign) NSTimeInterval lastPollTimestamp;
 @property (nonatomic, assign) BOOL isDimmed;
+@property (nonatomic, assign) NSInteger displayMode;
 - (void)startPolling;
 - (void)stopPolling;
 - (void)refreshMetrics;
@@ -754,32 +799,45 @@ static NSString *FormatDataRate(double bytesPerSec) {
     NSTimeInterval elapsed = now - self.lastPollTimestamp;
     if (elapsed <= 0.0) elapsed = 2.0;
     PerfNetStats prevStats = self.lastNetStats;
+    NSInteger mode = self.displayMode;
 
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        float cpu = QueryCurrentProcessCPU();
-        float gpu = QueryCurrentGPU();
-        PerfNetStats currentNet = QueryCurrentNetStats();
+        NSString *displayText = nil;
+        PerfNetStats currentNet = prevStats;
+        if (mode == 1) {
+            displayText = InstagramDash1440p_GetProfSummary() ?: @"[MEAS] waiting...";
+        } else {
+            float cpu = QueryCurrentProcessCPU();
+            float gpu = QueryCurrentGPU();
+            currentNet = QueryCurrentNetStats();
 
-        uint64_t deltaWifi = (currentNet.wifiInBytes + currentNet.wifiOutBytes) - (prevStats.wifiInBytes + prevStats.wifiOutBytes);
-        uint64_t deltaCell = (currentNet.cellInBytes + currentNet.cellOutBytes) - (prevStats.cellInBytes + prevStats.cellOutBytes);
-        NSString *netText = [NSString stringWithFormat:@"Net: %@", FormatDataRate(MAX((double)deltaWifi / elapsed, (double)deltaCell / elapsed))];
-        NSString *displayText = (gpu >= 0.0f)
-            ? [NSString stringWithFormat:@"CPU: %.0f%% | GPU: %.0f%% | %@", cpu, gpu, netText]
-            : [NSString stringWithFormat:@"CPU: %.0f%% | GPU: -- | %@", cpu, netText];
+            uint64_t deltaWifi = (currentNet.wifiInBytes + currentNet.wifiOutBytes) - (prevStats.wifiInBytes + prevStats.wifiOutBytes);
+            uint64_t deltaCell = (currentNet.cellInBytes + currentNet.cellOutBytes) - (prevStats.cellInBytes + prevStats.cellOutBytes);
+            NSString *netText = [NSString stringWithFormat:@"Net: %@", FormatDataRate(MAX((double)deltaWifi / elapsed, (double)deltaCell / elapsed))];
+            displayText = (gpu >= 0.0f)
+                ? [NSString stringWithFormat:@"CPU: %.0f%% | GPU: %.0f%% | %@", cpu, gpu, netText]
+                : [NSString stringWithFormat:@"CPU: %.0f%% | GPU: -- | %@", cpu, netText];
+        }
 
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            strongSelf.lastNetStats = currentNet;
-            strongSelf.lastPollTimestamp = now;
+            if (!strongSelf || strongSelf.displayMode != mode) return;
+            if (mode == 0) {
+                strongSelf.lastNetStats = currentNet;
+                strongSelf.lastPollTimestamp = now;
+            }
             strongSelf.titleLabel.text = displayText;
+            strongSelf.titleLabel.adjustsFontSizeToFitWidth = (mode == 1);
+            strongSelf.titleLabel.minimumScaleFactor = (mode == 1) ? 0.60f : 1.0f;
 
-            CGSize fit = [strongSelf.titleLabel sizeThatFits:CGSizeMake(260.0f, 14.0f)];
-            CGFloat targetWidth = MAX(84.0f, MIN(260.0f, fit.width + 17.0f));
             CGFloat superW = (strongSelf.superview && strongSelf.superview.bounds.size.width > 100.0f)
                 ? strongSelf.superview.bounds.size.width
                 : [UIScreen mainScreen].bounds.size.width;
+            CGFloat maxWidth = (mode == 1) ? MAX(140.0f, superW - 18.0f) : 260.0f;
+            CGFloat minWidth = (mode == 1) ? 140.0f : 84.0f;
+            CGSize fit = [strongSelf.titleLabel sizeThatFits:CGSizeMake(maxWidth, 14.0f)];
+            CGFloat targetWidth = MAX(minWidth, MIN(maxWidth, fit.width + (mode == 1 ? 18.0f : 17.0f)));
             targetWidth = MIN(targetWidth, MAX(84.0f, superW - 18.0f));
 
             CGRect f = strongSelf.frame;
@@ -795,10 +853,14 @@ static NSString *FormatDataRate(double bytesPerSec) {
 
 - (void)handleTap:(UITapGestureRecognizer *)gesture {
     if (self.isDimmed) {
-        [UIView animateWithDuration:0.25 animations:^{ self.alpha = 0.30f; }];
+        CGFloat targetAlpha = (self.displayMode == 1) ? 0.88f : 0.30f;
+        [UIView animateWithDuration:0.25 animations:^{ self.alpha = targetAlpha; }];
         self.isDimmed = NO;
         return;
     }
+    self.displayMode = (self.displayMode + 1) % 2;
+    CGFloat targetAlpha = (self.displayMode == 1) ? 0.88f : 0.30f;
+    [UIView animateWithDuration:0.2 animations:^{ self.alpha = targetAlpha; }];
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
     [self refreshMetrics];
 }
@@ -807,7 +869,8 @@ static NSString *FormatDataRate(double bytesPerSec) {
     if (gesture.state == UIGestureRecognizerStateBegan) {
         self.isDimmed = !self.isDimmed;
         [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
-        [UIView animateWithDuration:0.25 animations:^{ self.alpha = self.isDimmed ? 0.15f : 0.30f; }];
+        CGFloat activeAlpha = (self.displayMode == 1) ? 0.88f : 0.30f;
+        [UIView animateWithDuration:0.25 animations:^{ self.alpha = self.isDimmed ? 0.15f : activeAlpha; }];
     }
 }
 
@@ -1140,6 +1203,8 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
         [_controlsScroll addSubview:_irStatusLabel];
 
         _modeBtn = [self actionButton:nil action:@selector(modeTapped) label:@"Video quality mode"];
+        _modeBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+        _modeBtn.titleLabel.minimumScaleFactor = 0.70f;
         _modeBtn.accessibilityHint = @"Tap to cycle modes; press and hold to switch Max and Off";
         UILongPressGestureRecognizer *modeLP = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(modeLongPressed:)];
         modeLP.minimumPressDuration = 0.45;
@@ -1571,12 +1636,13 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
     InstagramDash1440pMode mode = InstagramDash1440p_GetMode();
     NSString *title = @"Vid Off";
     switch (mode) {
-        case InstagramDash1440pMode_MaxResolution:      title = @"Vid MAX";  break;
-        // case InstagramDash1440pMode_CellularSpoof1080p: title = @"Vid 1080"; break; // [COMMENTED OUT FOR NOW]
-        case InstagramDash1440pMode_CellularLowStart:   title = @"Vid LOW";  break;
-        case InstagramDash1440pMode_CellularABR1080:    title = @"Vid ABR";  break;
+        case InstagramDash1440pMode_MaxResolution:      title = @"Vid MAX";   break;
+        case InstagramDash1440pMode_CellularSpoof1080p: title = @"Vid 1080";  break;
+        case InstagramDash1440pMode_Cellular1440p:      title = @"Cell 1440"; break;
+        case InstagramDash1440pMode_CellularLowStart:   title = @"Vid LOW";   break;
+        case InstagramDash1440pMode_CellularABR1080:    title = @"Vid ABR";   break;
         case InstagramDash1440pMode_Disabled:
-        default:                                        title = @"Vid Off";  break;
+        default:                                        title = @"Vid Off";   break;
     }
     BOOL on = (mode != InstagramDash1440pMode_Disabled);
     [self.modeBtn setTitle:title forState:UIControlStateNormal];
@@ -1603,6 +1669,7 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 @interface InstagramReverbHUDManager () <UIDocumentPickerDelegate>
 @property (nonatomic, strong) IGRevOverlayWindow *overlayWindow;
 @property (nonatomic, strong) IGRevFloatingButton *floatingButton;
+@property (nonatomic, strong) IGRevFloatingButton *refreshButton;
 @property (nonatomic, strong) InstagramDash1440pPill *dashPill;
 @property (nonatomic, strong) InstagramPerfHUDPill *perfPill;
 @property (nonatomic, strong) IGRevHUDView *hudView;
@@ -1616,6 +1683,93 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 @end
 
 static const char kThreeFingerHoldKey = 0;
+
+static void ResetInstagramUIStateInScene(UIWindowScene *scene) {
+    if (!scene) return;
+    UIApplication *app = UIApplication.sharedApplication;
+    SEL isIgnSel = sel_registerName("isIgnoringInteractionEvents");
+    SEL endIgnSel = sel_registerName("endIgnoringInteractionEvents");
+    if ([app respondsToSelector:isIgnSel] && [app respondsToSelector:endIgnSel]) {
+        if (((BOOL (*)(id, SEL))objc_msgSend)(app, isIgnSel)) {
+            ((void (*)(id, SEL))objc_msgSend)(app, endIgnSel);
+        }
+    }
+
+    for (UIWindow *w in scene.windows) {
+        if ([w isKindOfClass:IGRevOverlayWindow.class] || w.hidden) continue;
+        if (!w.userInteractionEnabled) w.userInteractionEnabled = YES;
+        if (w.layer.speed < 0.01f) w.layer.speed = 1.0f;
+        [w endEditing:YES];
+
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:w];
+        while (stack.count > 0) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            if (v.hidden || v.alpha <= 0.01f) continue;
+            if (v.layer.speed < 0.01f) v.layer.speed = 1.0f;
+
+            for (UIGestureRecognizer *gr in [v.gestureRecognizers copy]) {
+                if (!gr.enabled) continue;
+                const char *cname = object_getClassName(gr);
+                if (cname && strncmp(cname, "_UISystemGesture", 16) == 0) continue;
+                gr.enabled = NO;
+                gr.enabled = YES;
+            }
+            if ([v isKindOfClass:[UIScrollView class]]) {
+                UIScrollView *sv = (UIScrollView *)v;
+                [sv.layer removeAllAnimations];
+                [sv setContentOffset:sv.contentOffset animated:NO];
+                UIPanGestureRecognizer *pan = sv.panGestureRecognizer;
+                if (pan && pan.enabled) {
+                    pan.enabled = NO;
+                    pan.enabled = YES;
+                }
+                if (sv.isPagingEnabled && sv.bounds.size.width > 10.0f && sv.bounds.size.height > 10.0f) {
+                    CGFloat pw = sv.bounds.size.width, ph = sv.bounds.size.height;
+                    UIEdgeInsets ins = sv.adjustedContentInset;
+                    CGFloat minX = -ins.left, minY = -ins.top;
+                    CGFloat maxX = MAX(minX, sv.contentSize.width + ins.right - pw);
+                    CGFloat maxY = MAX(minY, sv.contentSize.height + ins.bottom - ph);
+                    CGPoint cur = sv.contentOffset;
+                    CGFloat sx = roundf((float)(cur.x / pw)) * pw;
+                    CGFloat sy = roundf((float)(cur.y / ph)) * ph;
+                    sx = MAX(minX, MIN(maxX, sx));
+                    sy = MAX(minY, MIN(maxY, sy));
+                    if (fabs(cur.x - sx) > 2.0f || fabs(cur.y - sy) > 2.0f) {
+                        [sv setContentOffset:CGPointMake(sx, sy) animated:YES];
+                    }
+                }
+                if ([sv isKindOfClass:[UICollectionView class]] || [sv isKindOfClass:[UITableView class]]) {
+                    [sv setNeedsLayout];
+                    [sv layoutIfNeeded];
+                }
+            }
+            for (UIView *sub in v.subviews) {
+                [stack addObject:sub];
+            }
+        }
+
+        UIViewController *vc = w.rootViewController;
+        for (int depth = 0; depth < 16 && vc; depth++) {
+            if (vc.isViewLoaded) {
+                vc.view.userInteractionEnabled = YES;
+                if (vc.view.layer.speed < 0.01f) vc.view.layer.speed = 1.0f;
+                [vc.view setNeedsLayout];
+                [vc.view layoutIfNeeded];
+            }
+            if (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+                vc = vc.presentedViewController;
+            } else if ([vc isKindOfClass:[UITabBarController class]]) {
+                vc = ((UITabBarController *)vc).selectedViewController;
+            } else if ([vc isKindOfClass:[UINavigationController class]]) {
+                vc = ((UINavigationController *)vc).topViewController;
+            } else {
+                break;
+            }
+        }
+    }
+    [CATransaction flush];
+}
 
 @implementation InstagramReverbHUDManager
 
@@ -1639,6 +1793,16 @@ static const char kThreeFingerHoldKey = 0;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes)
         if ([scene isKindOfClass:UIWindowScene.class]) return (UIWindowScene *)scene;
     return nil;
+}
+
+- (void)resetInstagramUI {
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    [self.refreshButton playResetSpin];
+    if (self.isHUDVisible) {
+        [self hideHUD];
+    }
+    ResetInstagramUIStateInScene([self findActiveWindowScene]);
+    [self startOverlay];
 }
 
 - (void)attachThreeFingerGestureToScene:(UIWindowScene *)scene {
@@ -1674,6 +1838,7 @@ static const char kThreeFingerHoldKey = 0;
 
 - (void)setOverlayButtonsHidden:(BOOL)hidden animated:(BOOL)animated {
     static const CGFloat kOverlayButtonAlpha = 0.30f;
+    static const CGFloat kRefreshButtonAlpha = 0.85f;
     self.overlayButtonsHidden = hidden;
 
     if (hidden) {
@@ -1687,20 +1852,24 @@ static const char kThreeFingerHoldKey = 0;
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (!strongSelf) return;
                 strongSelf.floatingButton.alpha = 0.0f;
+                strongSelf.refreshButton.alpha = 0.0f;
                 strongSelf.perfPill.alpha = 0.0f;
                 strongSelf.dashPill.alpha = 0.0f;
             } completion:^(BOOL finished) {
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (!strongSelf || !strongSelf.overlayButtonsHidden) return;
                 strongSelf.floatingButton.hidden = YES;
+                strongSelf.refreshButton.hidden = YES;
                 strongSelf.perfPill.hidden = YES;
                 strongSelf.dashPill.hidden = YES;
             }];
         } else {
             self.floatingButton.alpha = 0.0f;
+            self.refreshButton.alpha = 0.0f;
             self.perfPill.alpha = 0.0f;
             self.dashPill.alpha = 0.0f;
             self.floatingButton.hidden = YES;
+            self.refreshButton.hidden = YES;
             self.perfPill.hidden = YES;
             self.dashPill.hidden = YES;
         }
@@ -1720,6 +1889,9 @@ static const char kThreeFingerHoldKey = 0;
     if (animated && self.floatingButton.hidden) {
         self.floatingButton.alpha = 0.0f;
     }
+    if (animated && self.refreshButton.hidden) {
+        self.refreshButton.alpha = 0.0f;
+    }
     if (animated && !badgesHidden && self.perfPill.hidden) {
         self.perfPill.alpha = 0.0f;
     }
@@ -1729,6 +1901,8 @@ static const char kThreeFingerHoldKey = 0;
 
     self.floatingButton.hidden = NO;
     [self.floatingButton refreshAppearance];
+    self.refreshButton.hidden = NO;
+    [self.refreshButton refreshAppearance];
 
     self.dashPill.hidden = badgesHidden;
     self.perfPill.hidden = badgesHidden;
@@ -1748,6 +1922,7 @@ static const char kThreeFingerHoldKey = 0;
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf || strongSelf.overlayButtonsHidden) return;
             strongSelf.floatingButton.alpha = kOverlayButtonAlpha;
+            strongSelf.refreshButton.alpha = kRefreshButtonAlpha;
             if (!badgesHidden) {
                 strongSelf.dashPill.alpha = kOverlayButtonAlpha;
                 strongSelf.perfPill.alpha = perfAlpha;
@@ -1755,6 +1930,7 @@ static const char kThreeFingerHoldKey = 0;
         }];
     } else {
         self.floatingButton.alpha = kOverlayButtonAlpha;
+        self.refreshButton.alpha = kRefreshButtonAlpha;
         if (!badgesHidden) {
             self.dashPill.alpha = kOverlayButtonAlpha;
             self.perfPill.alpha = perfAlpha;
@@ -1779,12 +1955,21 @@ static const char kThreeFingerHoldKey = 0;
     UIView *container = self.overlayWindow.rootViewController.view;
     if (!container) return;
 
+    CGFloat containerW = (container.bounds.size.width > 100.0f) ? container.bounds.size.width : UIScreen.mainScreen.bounds.size.width;
+    CGFloat safeTop = MAX(container.safeAreaInsets.top, self.overlayWindow.safeAreaInsets.top);
+    if (safeTop < 20.0f) {
+        for (UIWindow *w in scene.windows)
+            if (w != self.overlayWindow && w.safeAreaInsets.top > safeTop) safeTop = w.safeAreaInsets.top;
+    }
+    CGFloat dashY = MAX(72.0f, safeTop + 10.0f);
+    self.currentDashY = dashY;
+
+    CGFloat size = 22.0f;
     if (!self.floatingButton) {
-        CGFloat size = 22.0f;
         self.floatingButton = [[IGRevFloatingButton alloc] initWithFrame:CGRectMake(0, 0, size, size)];
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:kButtonCenterKey];
         CGPoint center = saved ? CGPointFromString(saved)
-                               : CGPointMake(container.bounds.size.width - size / 2.0f - 10.0f, container.bounds.size.height * 0.58f);
+                               : CGPointMake(containerW - size / 2.0f - 10.0f, container.bounds.size.height * 0.58f);
         self.floatingButton.center = ClampCenter(center, self.floatingButton.bounds.size, container.bounds, UIEdgeInsetsMake(40, 8, 40, 8));
         __weak typeof(self) weakSelf = self;
         self.floatingButton.tapHandler = ^{
@@ -1794,14 +1979,26 @@ static const char kThreeFingerHoldKey = 0;
     if (self.floatingButton.superview != container) [container addSubview:self.floatingButton];
     [container bringSubviewToFront:self.floatingButton];
 
-    CGFloat containerW = (container.bounds.size.width > 100.0f) ? container.bounds.size.width : UIScreen.mainScreen.bounds.size.width;
-    CGFloat safeTop = MAX(container.safeAreaInsets.top, self.overlayWindow.safeAreaInsets.top);
-    if (safeTop < 20.0f) {
-        for (UIWindow *w in scene.windows)
-            if (w != self.overlayWindow && w.safeAreaInsets.top > safeTop) safeTop = w.safeAreaInsets.top;
+    CGFloat refreshSize = 28.0f;
+    if (!self.refreshButton) {
+        self.refreshButton = [[IGRevFloatingButton alloc] initWithFrame:CGRectMake(0, 0, refreshSize, refreshSize)
+                                                             symbolName:@"arrow.clockwise"
+                                                           fallbackText:@"↻"
+                                                     accessibilityLabel:@"Reset Instagram UI"
+                                                              centerKey:kRefreshButtonCenterKey
+                                                    tracksReverbEnabled:NO];
+        NSString *savedRefresh = [NSUserDefaults.standardUserDefaults stringForKey:kRefreshButtonCenterKey];
+        CGPoint rCenter = savedRefresh
+            ? CGPointFromString(savedRefresh)
+            : CGPointMake(containerW - refreshSize / 2.0f - 10.0f, MAX(96.0f, safeTop + 44.0f));
+        self.refreshButton.center = ClampCenter(rCenter, self.refreshButton.bounds.size, container.bounds, UIEdgeInsetsMake(40, 8, 40, 8));
+        __weak typeof(self) weakSelf = self;
+        self.refreshButton.tapHandler = ^{
+            [weakSelf resetInstagramUI];
+        };
     }
-    CGFloat dashY = MAX(72.0f, safeTop + 10.0f);
-    self.currentDashY = dashY;
+    if (self.refreshButton.superview != container) [container addSubview:self.refreshButton];
+    [container bringSubviewToFront:self.refreshButton];
 
     if (!self.dashPill) {
         self.dashPill = [[InstagramDash1440pPill alloc] initWithFrame:CGRectMake(containerW - 92.0f, dashY, 80.0f, 14.0f)];
@@ -1820,13 +2017,6 @@ static const char kThreeFingerHoldKey = 0;
     if (!self.coldStartHideScheduled) {
         self.coldStartHideScheduled = YES;
         [self setOverlayButtonsHidden:NO animated:NO];
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            if (strongSelf.userToggledOverlay || strongSelf.isHUDVisible) return;
-            [strongSelf setOverlayButtonsHidden:YES animated:YES];
-        });
     } else {
         [self setOverlayButtonsHidden:self.overlayButtonsHidden animated:NO];
     }
