@@ -35,16 +35,13 @@ static NSString *g_currentFdashFilename = @"fdash-ready";
 static pthread_mutex_t g_stateMutex = PTHREAD_MUTEX_INITIALIZER;
 
 // ============================================================================
-// Directory Resolution & Multi-Destination File Logging
+// Directory Resolution & Crash Log Paths
 // ============================================================================
 
 static char g_tweakDirPath[1024] = {0};
 static char g_docDirPath[1024] = {0};
-static char g_dashLogFilePathTweak[1024] = {0};
-static char g_dashLogFilePathDoc[1024] = {0};
 static char g_dashCrashFilePathTweak[1024] = {0};
 static char g_dashCrashFilePathDoc[1024] = {0};
-static pthread_mutex_t g_logMutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void ResolveDirectories(void) {
     static dispatch_once_t onceToken;
@@ -76,9 +73,7 @@ static void ResolveDirectories(void) {
             snprintf(g_docDirPath, sizeof(g_docDirPath), "/tmp");
         }
 
-        // Set file paths
-        snprintf(g_dashLogFilePathTweak, sizeof(g_dashLogFilePathTweak), "%s/InstagramDash1440p.log", g_tweakDirPath);
-        snprintf(g_dashLogFilePathDoc, sizeof(g_dashLogFilePathDoc), "%s/InstagramDash1440p.log", g_docDirPath);
+        // Set crash file paths
         snprintf(g_dashCrashFilePathTweak, sizeof(g_dashCrashFilePathTweak), "%s/InstagramDash1440p_crash.log", g_tweakDirPath);
         snprintf(g_dashCrashFilePathDoc, sizeof(g_dashCrashFilePathDoc), "%s/InstagramDash1440p_crash.log", g_docDirPath);
     });
@@ -86,45 +81,13 @@ static void ResolveDirectories(void) {
 
 static void DashLogToFile(NSString *format, ...) {
     if (!format) return;
-    ResolveDirectories();
 
     va_list args;
     va_start(args, format);
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
 
-    time_t rawtime;
-    struct tm timeinfo;
-    char timeBuf[32];
-    time(&rawtime);
-    localtime_r(&rawtime, &timeinfo);
-    strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S", &timeinfo);
-
-    NSString *logLine = [NSString stringWithFormat:@"[%s] [InstagramDash1440p] %@\n", timeBuf, msg];
-    const char *utf8Str = [logLine UTF8String];
-    size_t len = strlen(utf8Str);
-
     NSLog(@"[InstagramDash1440p] %@", msg);
-
-    pthread_mutex_lock(&g_logMutex);
-
-    if (g_dashLogFilePathTweak[0] != '\0') {
-        int fd = open(g_dashLogFilePathTweak, O_WRONLY | O_CREAT | O_APPEND, 0666);
-        if (fd >= 0) {
-            write(fd, utf8Str, len);
-            close(fd);
-        }
-    }
-
-    if (g_dashLogFilePathDoc[0] != '\0' && strcmp(g_dashLogFilePathTweak, g_dashLogFilePathDoc) != 0) {
-        int fd = open(g_dashLogFilePathDoc, O_WRONLY | O_CREAT | O_APPEND, 0666);
-        if (fd >= 0) {
-            write(fd, utf8Str, len);
-            close(fd);
-        }
-    }
-
-    pthread_mutex_unlock(&g_logMutex);
 }
 
 // ============================================================================
@@ -263,8 +226,8 @@ static void InstallCrashHandlers(void) {
         sigaction(SIGILL, &sa, NULL);
         sigaction(SIGFPE, &sa, NULL);
 
-        DashLogToFile(@"Crash handlers installed successfully. Log file: %s | Crash file: %s",
-                      g_dashLogFilePathTweak, g_dashCrashFilePathTweak);
+        DashLogToFile(@"Crash handlers installed successfully. Crash file: %s",
+                      g_dashCrashFilePathTweak);
     });
 }
 
@@ -453,8 +416,6 @@ static void UpdateRepresentationInfo(id rep) {
     pthread_mutex_unlock(&g_stateMutex);
 
     if (changed) {
-        DashLogToFile(@"Quality updated -> Quality: %@, File: %@ (Actual 1440p: %d, Resolution: %.0fx%.0f)",
-                      quality, fdashName, is1440p, sz.width, sz.height);
         dispatch_async(dispatch_get_main_queue(), ^{
             [[NSNotificationCenter defaultCenter] postNotificationName:kInstagramDash1440pStateDidChangeNotification object:nil];
         });

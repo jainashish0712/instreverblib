@@ -47,6 +47,19 @@ static UIButton *CreateTinyStepButton(NSString *title) {
 
 @implementation InstagramReverbOverlayWindow
 
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *container = self.rootViewController.view;
+    if (!container) return NO;
+    for (UIView *sub in container.subviews) {
+        if (sub.hidden || !sub.userInteractionEnabled || sub.alpha <= 0.01f) continue;
+        CGPoint subPoint = [self convertPoint:point toView:sub];
+        if ([sub pointInside:subPoint withEvent:event]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hitView = [super hitTest:point withEvent:event];
     if (!hitView || hitView == self || hitView == self.rootViewController.view) {
@@ -162,6 +175,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
 @property (nonatomic, strong) UIView *fillView;
 @property (nonatomic, strong) MPVolumeView *internalVolumeView;
 @property (nonatomic, strong) NSTimer *inactivityTimer;
+@property (nonatomic, strong) NSTimer *volumeTeardownTimer;
 
 // Touch, Swipe & 4-Second Hold Drag State
 @property (nonatomic, strong) NSTimer *holdTimer;
@@ -206,12 +220,6 @@ static UIButton *CreateTinyStepButton(NSString *title) {
         _fillView.userInteractionEnabled = NO;
         [self addSubview:_fillView];
 
-        // Offscreen MPVolumeView to programmatically set system volume
-        _internalVolumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(-1000, -1000, 1, 1)];
-        _internalVolumeView.alpha = 0.01f;
-        _internalVolumeView.userInteractionEnabled = NO;
-        [self addSubview:_internalVolumeView];
-
         // Observers for system volume changes (hardware buttons, headphones, etc.)
         @try {
             [[AVAudioSession sharedInstance] addObserver:self
@@ -237,6 +245,43 @@ static UIButton *CreateTinyStepButton(NSString *title) {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_holdTimer invalidate];
     [_inactivityTimer invalidate];
+    [_volumeTeardownTimer invalidate];
+    [_internalVolumeView removeFromSuperview];
+    _internalVolumeView = nil;
+}
+
+- (void)ensureInternalVolumeView {
+    [self.volumeTeardownTimer invalidate];
+    self.volumeTeardownTimer = nil;
+
+    if (!self.internalVolumeView) {
+        self.internalVolumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(-1000, -1000, 1, 1)];
+        self.internalVolumeView.alpha = 0.01f;
+        self.internalVolumeView.userInteractionEnabled = NO;
+        [self addSubview:self.internalVolumeView];
+        [self.internalVolumeView layoutIfNeeded];
+    }
+}
+
+- (void)scheduleInternalVolumeViewTeardown {
+    [self.volumeTeardownTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.volumeTeardownTimer = [NSTimer timerWithTimeInterval:0.4
+                                                      target:weakSelf
+                                                    selector:@selector(teardownInternalVolumeView)
+                                                    userInfo:nil
+                                                     repeats:NO];
+    [[NSRunLoop mainRunLoop] addTimer:self.volumeTeardownTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)teardownInternalVolumeView {
+    [self.volumeTeardownTimer invalidate];
+    self.volumeTeardownTimer = nil;
+
+    if (!self.isSwipingVolume && self.internalVolumeView) {
+        [self.internalVolumeView removeFromSuperview];
+        self.internalVolumeView = nil;
+    }
 }
 
 - (float)currentSystemVolume {
@@ -255,6 +300,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
 - (void)setSystemVolume:(float)volume {
     volume = fmaxf(0.0f, fminf(1.0f, volume));
     [self updateFillForVolume:volume];
+    [self ensureInternalVolumeView];
 
     for (UIView *sub in self.internalVolumeView.subviews) {
         if ([sub isKindOfClass:[UISlider class]]) {
@@ -400,6 +446,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
     }
 
     self.isSwipingVolume = NO;
+    [self scheduleInternalVolumeViewTeardown];
     [self revealAndResetTimer];
 }
 
@@ -418,6 +465,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
     }
 
     self.isSwipingVolume = NO;
+    [self scheduleInternalVolumeViewTeardown];
     [self revealAndResetTimer];
 }
 
@@ -492,6 +540,8 @@ static UIButton *CreateTinyStepButton(NSString *title) {
 @property (nonatomic, copy) void (^closeHandler)(void);
 
 - (void)refreshValues;
+- (void)attachVolumeView;
+- (void)detachVolumeView;
 
 @end
 
@@ -663,16 +713,6 @@ static UIButton *CreateTinyStepButton(NSString *title) {
         _volumeValLabel.textColor = [UIColor colorWithWhite:0.85f alpha:1.0f];
         [_contentContainer addSubview:_volumeValLabel];
 
-        _volumeView = [[MPVolumeView alloc] init];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        _volumeView.showsRouteButton = NO;
-#pragma clang diagnostic pop
-        _volumeView.tintColor = ACCENT_COLOR;
-        [_volumeView setVolumeThumbImage:thumb forState:UIControlStateNormal];
-        [_volumeView setVolumeThumbImage:thumb forState:UIControlStateHighlighted];
-        [_contentContainer addSubview:_volumeView];
-
         // 5. Reset Defaults Button (Compact)
         _resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
         [_resetBtn setTitle:@"Reset to Defaults" forState:UIControlStateNormal];
@@ -795,24 +835,50 @@ static UIButton *CreateTinyStepButton(NSString *title) {
     _volumePlusBtn.frame = CGRectMake(plusX, y + 0.5f, btnW, btnH);
     _volumeValLabel.frame = CGRectMake(valX, y, valW, rowH);
     y += rowH + rowSpacing;
-    _volumeView.frame = CGRectMake(pad, y, w, sliderH);
-    y += sliderH + 6.0f;
+    if (_volumeView) {
+        _volumeView.frame = CGRectMake(pad, y, w, sliderH);
 
-    // Ensure volume subview slider has correct compact thumb, tint, and touch listener
-    UIImage *thumb = CreateCompactThumb(11.0f);
-    for (UIView *sub in _volumeView.subviews) {
-        if ([sub isKindOfClass:[UISlider class]]) {
-            UISlider *volSlider = (UISlider *)sub;
-            volSlider.tintColor = ACCENT_COLOR;
-            [volSlider setThumbImage:thumb forState:UIControlStateNormal];
-            [volSlider setThumbImage:thumb forState:UIControlStateHighlighted];
-            [volSlider removeTarget:self action:@selector(volumeSliderChanged:) forControlEvents:UIControlEventValueChanged];
-            [volSlider addTarget:self action:@selector(volumeSliderChanged:) forControlEvents:UIControlEventValueChanged];
+        // Ensure volume subview slider has correct compact thumb, tint, and touch listener
+        UIImage *thumb = CreateCompactThumb(11.0f);
+        for (UIView *sub in _volumeView.subviews) {
+            if ([sub isKindOfClass:[UISlider class]]) {
+                UISlider *volSlider = (UISlider *)sub;
+                volSlider.tintColor = ACCENT_COLOR;
+                [volSlider setThumbImage:thumb forState:UIControlStateNormal];
+                [volSlider setThumbImage:thumb forState:UIControlStateHighlighted];
+                [volSlider removeTarget:self action:@selector(volumeSliderChanged:) forControlEvents:UIControlEventValueChanged];
+                [volSlider addTarget:self action:@selector(volumeSliderChanged:) forControlEvents:UIControlEventValueChanged];
+            }
         }
     }
+    y += sliderH + 6.0f;
 
     // 5. Reset Defaults Button
     _resetBtn.frame = CGRectMake(pad, y, w, 22.0f);
+}
+
+- (void)attachVolumeView {
+    if (_volumeView) return;
+    UIImage *thumb = CreateCompactThumb(11.0f);
+    _volumeView = [[MPVolumeView alloc] init];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    _volumeView.showsRouteButton = NO;
+#pragma clang diagnostic pop
+    _volumeView.tintColor = ACCENT_COLOR;
+    [_volumeView setVolumeThumbImage:thumb forState:UIControlStateNormal];
+    [_volumeView setVolumeThumbImage:thumb forState:UIControlStateHighlighted];
+    [_contentContainer addSubview:_volumeView];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    [self refreshValues];
+}
+
+- (void)detachVolumeView {
+    if (_volumeView) {
+        [_volumeView removeFromSuperview];
+        _volumeView = nil;
+    }
 }
 
 - (void)refreshValues {
@@ -835,7 +901,7 @@ static UIButton *CreateTinyStepButton(NSString *title) {
     self.roomValLabel.text = [NSString stringWithFormat:@"%.2f", room];
 
     // Volume (0% to 100%)
-    float currentVol = 0.5f;
+    float currentVol = [[AVAudioSession sharedInstance] outputVolume];
     for (UIView *sub in self.volumeView.subviews) {
         if ([sub isKindOfClass:[UISlider class]]) {
             currentVol = ((UISlider *)sub).value;
@@ -938,6 +1004,9 @@ static UIButton *CreateTinyStepButton(NSString *title) {
 // System Volume: Slider & +/- Step (Interval: 7% / 0.07)
 // ----------------------------------------------------------------------------
 - (void)volumeStep:(float)delta {
+    if (!self.volumeView) {
+        [self attachVolumeView];
+    }
     for (UIView *sub in self.volumeView.subviews) {
         if ([sub isKindOfClass:[UISlider class]]) {
             UISlider *slider = (UISlider *)sub;
@@ -1315,8 +1384,9 @@ static UIButton *CreateTinyStepButton(NSString *title) {
             };
         } else {
             self.hudView.frame = CGRectMake(hudX, hudY, hudW, hudH);
-            [self.hudView refreshValues];
         }
+        [self.hudView attachVolumeView];
+        [self.hudView refreshValues];
 
         // Add ONLY the HUD view to container. NO full-screen dim background view is added,
         // ensuring touches outside the HUD pass through completely to Instagram beneath.
@@ -1344,7 +1414,10 @@ static UIButton *CreateTinyStepButton(NSString *title) {
             self.hudView.alpha = 0.0f;
             self.hudView.transform = CGAffineTransformMakeScale(0.85f, 0.85f);
         } completion:^(BOOL finished) {
-            [self.hudView removeFromSuperview];
+            if (!self.isHUDVisible) {
+                [self.hudView removeFromSuperview];
+                [self.hudView detachVolumeView];
+            }
         }];
     });
 }

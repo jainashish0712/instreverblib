@@ -49,12 +49,9 @@ typedef struct section section_t;
 #endif
 
 // ============================================================================
-// Runtime File-Based Diagnostic Logger & Crash Reporter
+// Runtime Diagnostic Logger & Crash Reporter
 // ============================================================================
-static FILE *g_logFile = NULL;
-static char g_logFilePath[1024] = {0};
 static char g_crashFilePath[1024] = {0};
-static pthread_mutex_t g_logMutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void IGLog(const char *format, ...) {
     char msg[1024];
@@ -63,22 +60,8 @@ static void IGLog(const char *format, ...) {
     vsnprintf(msg, sizeof(msg), format, args);
     va_end(args);
 
-    // 1. Console / os_log
+    // Console / os_log
     NSLog(@"[InstagramReverb] %s", msg);
-
-    // 2. Thread-safe persistent file logging
-    pthread_mutex_lock(&g_logMutex);
-    if (g_logFile) {
-        time_t rawtime;
-        struct tm *timeinfo;
-        char timeBuf[32];
-        time(&rawtime);
-        timeinfo = localtime(&rawtime);
-        strftime(timeBuf, sizeof(timeBuf), "%H:%M:%S", timeinfo);
-        fprintf(g_logFile, "[%s] %s\n", timeBuf, msg);
-        fflush(g_logFile);
-    }
-    pthread_mutex_unlock(&g_logMutex);
 }
 
 // POSIX Signal Handler for hardware faults
@@ -1179,15 +1162,12 @@ static void InstagramReverbInit(void) {
 
     NSSetUncaughtExceptionHandler(&UncaughtExceptionHandler);
 
-    // 2. Initialize Persistent File Logger in Documents/
+    // 2. Initialize Crash Log Path in Documents/
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *docDir = paths.firstObject;
     if (docDir) {
-        NSString *logPath = [docDir stringByAppendingPathComponent:@"InstagramReverb.log"];
         NSString *crashPath = [docDir stringByAppendingPathComponent:@"InstagramReverb_crash.log"];
-        snprintf(g_logFilePath, sizeof(g_logFilePath), "%s", [logPath UTF8String]);
         snprintf(g_crashFilePath, sizeof(g_crashFilePath), "%s", [crashPath UTF8String]);
-        g_logFile = fopen(g_logFilePath, "a");
     }
 
     // IGLog("==================================================================");
