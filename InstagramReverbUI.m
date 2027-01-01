@@ -70,27 +70,62 @@ static CGPoint ClampCenter(CGPoint center, CGSize size, CGRect bounds, UIEdgeIns
 }
 
 // ============================================================================
-// Pass-through overlay window (never key; status bar and rotation follow app top screen)
+// Single-window pass-through overlay container (lives inside Instagram's host UIWindow)
 // ============================================================================
-@interface IGRevOverlayWindow : UIWindow
+@interface IGRevOverlayContainerView : UIView
 @end
 
-@implementation IGRevOverlayWindow
+@implementation IGRevOverlayContainerView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    }
+    return self;
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hitView = [super hitTest:point withEvent:event];
-    if (!hitView || hitView == self || hitView == self.rootViewController.view) return nil;
+    if (!hitView || hitView == self) return nil;
     return hitView;
 }
-- (BOOL)canBecomeKeyWindow {
-    return NO;
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    Class hudCls = NSClassFromString(@"IGRevHUDView");
+    for (UIView *v in self.subviews) {  // keep the button, pills, and panel on screen after rotation
+        if (hudCls && [v isKindOfClass:hudCls]) {
+            if (!CGAffineTransformIsIdentity(v.transform)) continue;
+            CGFloat maxH = MAX(200.0f, self.bounds.size.height - 60.0f);
+            CGFloat targetH = MIN(401.5f, maxH);
+            if (fabs(v.bounds.size.height - targetH) > 0.5f) {
+                CGRect b = v.bounds;
+                b.size.height = targetH;
+                v.bounds = b;
+            }
+        }
+        v.center = ClampCenter(v.center, v.bounds.size, self.bounds, UIEdgeInsetsMake(40, 6, 25, 6));
+    }
 }
 @end
+
+static UIWindow *FindHostKeyWindowInScene(UIWindowScene *scene) {
+    if (!scene) return nil;
+    for (UIWindow *w in scene.windows) {
+        if (w.isKeyWindow && !w.hidden && w.windowLevel < UIWindowLevelAlert) return w;
+    }
+    for (UIWindow *w in scene.windows) {
+        if (!w.hidden && w.windowLevel < UIWindowLevelAlert) return w;
+    }
+    return scene.windows.firstObject;
+}
 
 static UIViewController *AppTopViewController(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (!w.isKeyWindow || [w isKindOfClass:IGRevOverlayWindow.class]) continue;
+            if (!w.isKeyWindow) continue;
             UIViewController *vc = w.rootViewController;
             for (int i = 0; i < 16 && vc.presentedViewController && !vc.presentedViewController.isBeingDismissed; i++)
                 vc = vc.presentedViewController;
@@ -99,46 +134,6 @@ static UIViewController *AppTopViewController(void) {
     }
     return nil;
 }
-
-@interface IGRevOverlayViewController : UIViewController
-@end
-
-@implementation IGRevOverlayViewController
-- (BOOL)shouldAutorotate {
-    UIViewController *vc = AppTopViewController();
-    return vc ? vc.shouldAutorotate : YES;
-}
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
-    UIViewController *vc = AppTopViewController();
-    return vc ? vc.supportedInterfaceOrientations : UIInterfaceOrientationMaskAll;
-}
-- (BOOL)prefersStatusBarHidden {
-    UIViewController *vc = AppTopViewController();
-    for (int i = 0; i < 16 && vc.childViewControllerForStatusBarHidden; i++) vc = vc.childViewControllerForStatusBarHidden;
-    return vc.prefersStatusBarHidden;
-}
-- (UIStatusBarStyle)preferredStatusBarStyle {
-    UIViewController *vc = AppTopViewController();
-    for (int i = 0; i < 16 && vc.childViewControllerForStatusBarStyle; i++) vc = vc.childViewControllerForStatusBarStyle;
-    return vc ? vc.preferredStatusBarStyle : UIStatusBarStyleDefault;
-}
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    Class hudCls = NSClassFromString(@"IGRevHUDView");
-    for (UIView *v in self.view.subviews) {  // keep the button, pills, and panel on screen after rotation
-        if (hudCls && [v isKindOfClass:hudCls] && CGAffineTransformIsIdentity(v.transform)) {
-            CGFloat maxH = MAX(200.0f, self.view.bounds.size.height - 60.0f);
-            CGFloat targetH = MIN(401.5f, maxH);
-            if (fabs(v.bounds.size.height - targetH) > 0.5f) {
-                CGRect b = v.bounds;
-                b.size.height = targetH;
-                v.bounds = b;
-            }
-        }
-        v.center = ClampCenter(v.center, v.bounds.size, self.view.bounds, UIEdgeInsetsMake(40, 6, 25, 6));
-    }
-}
-@end
 
 // ============================================================================
 // Floating draggable button (compact black & white)
@@ -1667,22 +1662,17 @@ static const CGFloat kRowH = 14.0f, kSliderH = 14.0f, kRowSpacing = 2.0f, kBlock
 // Manager
 // ============================================================================
 @interface InstagramReverbHUDManager () <UIDocumentPickerDelegate>
-@property (nonatomic, strong) IGRevOverlayWindow *overlayWindow;
+@property (nonatomic, strong) IGRevOverlayContainerView *overlayContainer;
 @property (nonatomic, strong) IGRevFloatingButton *floatingButton;
 @property (nonatomic, strong) IGRevFloatingButton *refreshButton;
 @property (nonatomic, strong) InstagramDash1440pPill *dashPill;
 @property (nonatomic, strong) InstagramPerfHUDPill *perfPill;
 @property (nonatomic, strong) IGRevHUDView *hudView;
 @property (nonatomic, assign) BOOL isHUDVisible;
-@property (nonatomic, assign) BOOL overlayButtonsHidden;
-@property (nonatomic, assign) BOOL userToggledOverlay;
 @property (nonatomic, assign) BOOL coldStartHideScheduled;
-@property (nonatomic, assign) CFTimeInterval lastThreeFingerToggleTime;
 @property (nonatomic, assign) CGFloat currentDashY;
 @property (nonatomic, strong) NSTimer *irTimer;
 @end
-
-static const char kThreeFingerHoldKey = 0;
 
 static void ResetInstagramUIStateInScene(UIWindowScene *scene) {
     if (!scene) return;
@@ -1696,7 +1686,7 @@ static void ResetInstagramUIStateInScene(UIWindowScene *scene) {
     }
 
     for (UIWindow *w in scene.windows) {
-        if ([w isKindOfClass:IGRevOverlayWindow.class] || w.hidden) continue;
+        if (w.hidden) continue;
         if (!w.userInteractionEnabled) w.userInteractionEnabled = YES;
         if (w.layer.speed < 0.01f) w.layer.speed = 1.0f;
         [w endEditing:YES];
@@ -1705,6 +1695,7 @@ static void ResetInstagramUIStateInScene(UIWindowScene *scene) {
         while (stack.count > 0) {
             UIView *v = stack.lastObject;
             [stack removeLastObject];
+            if ([v isKindOfClass:[IGRevOverlayContainerView class]]) continue;
             if (v.hidden || v.alpha <= 0.01f) continue;
             if (v.layer.speed < 0.01f) v.layer.speed = 1.0f;
 
@@ -1805,77 +1796,9 @@ static void ResetInstagramUIStateInScene(UIWindowScene *scene) {
     [self startOverlay];
 }
 
-- (void)attachThreeFingerGestureToScene:(UIWindowScene *)scene {
-    if (!scene) return;
-    for (UIWindow *w in scene.windows) {
-        if ([w isKindOfClass:IGRevOverlayWindow.class]) continue;
-        if (w.windowLevel >= UIWindowLevelAlert) continue;
-        if (objc_getAssociatedObject(w, &kThreeFingerHoldKey)) continue;
-
-        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleThreeFingerHold:)];
-        lp.numberOfTouchesRequired = 3;
-        lp.minimumPressDuration = 0.45;
-        lp.allowableMovement = 25.0;
-        lp.cancelsTouchesInView = NO;
-        lp.delaysTouchesBegan = NO;
-        lp.delaysTouchesEnded = NO;
-        [w addGestureRecognizer:lp];
-        objc_setAssociatedObject(w, &kThreeFingerHoldKey, lp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-}
-
-- (void)handleThreeFingerHold:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
-    CFTimeInterval now = CACurrentMediaTime();
-    if (now - self.lastThreeFingerToggleTime < 0.5) return;
-    self.lastThreeFingerToggleTime = now;
-
-    self.userToggledOverlay = YES;
-    BOOL nextHidden = !self.overlayButtonsHidden;
-    [self setOverlayButtonsHidden:nextHidden animated:YES];
-    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
-}
-
-- (void)setOverlayButtonsHidden:(BOOL)hidden animated:(BOOL)animated {
+- (void)applyOverlayVisibility {
     static const CGFloat kOverlayButtonAlpha = 0.30f;
     static const CGFloat kRefreshButtonAlpha = 0.85f;
-    self.overlayButtonsHidden = hidden;
-
-    if (hidden) {
-        [self.perfPill stopPolling];
-        if (self.isHUDVisible) {
-            [self hideHUD];
-        }
-        if (animated) {
-            __weak typeof(self) weakSelf = self;
-            [UIView animateWithDuration:0.2 animations:^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) return;
-                strongSelf.floatingButton.alpha = 0.0f;
-                strongSelf.refreshButton.alpha = 0.0f;
-                strongSelf.perfPill.alpha = 0.0f;
-                strongSelf.dashPill.alpha = 0.0f;
-            } completion:^(BOOL finished) {
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf || !strongSelf.overlayButtonsHidden) return;
-                strongSelf.floatingButton.hidden = YES;
-                strongSelf.refreshButton.hidden = YES;
-                strongSelf.perfPill.hidden = YES;
-                strongSelf.dashPill.hidden = YES;
-            }];
-        } else {
-            self.floatingButton.alpha = 0.0f;
-            self.refreshButton.alpha = 0.0f;
-            self.perfPill.alpha = 0.0f;
-            self.dashPill.alpha = 0.0f;
-            self.floatingButton.hidden = YES;
-            self.refreshButton.hidden = YES;
-            self.perfPill.hidden = YES;
-            self.dashPill.hidden = YES;
-        }
-        return;
-    }
-
     BOOL badgesHidden = [NSUserDefaults.standardUserDefaults boolForKey:kBadgesHiddenKey];
     CGFloat perfAlpha = self.perfPill.isDimmed ? 0.15f : kOverlayButtonAlpha;
     CGFloat dashY = (self.currentDashY > 0.0f) ? self.currentDashY : 72.0f;
@@ -1884,19 +1807,6 @@ static void ResetInstagramUIStateInScene(UIWindowScene *scene) {
         CGRect pf = self.perfPill.frame;
         pf.origin.y = dashY + 16.5f;
         self.perfPill.frame = pf;
-    }
-
-    if (animated && self.floatingButton.hidden) {
-        self.floatingButton.alpha = 0.0f;
-    }
-    if (animated && self.refreshButton.hidden) {
-        self.refreshButton.alpha = 0.0f;
-    }
-    if (animated && !badgesHidden && self.perfPill.hidden) {
-        self.perfPill.alpha = 0.0f;
-    }
-    if (animated && !badgesHidden && self.dashPill.hidden) {
-        self.dashPill.alpha = 0.0f;
     }
 
     self.floatingButton.hidden = NO;
@@ -1916,50 +1826,36 @@ static void ResetInstagramUIStateInScene(UIWindowScene *scene) {
         [self.perfPill refreshMetrics];
     }
 
-    if (animated) {
-        __weak typeof(self) weakSelf = self;
-        [UIView animateWithDuration:0.2 animations:^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || strongSelf.overlayButtonsHidden) return;
-            strongSelf.floatingButton.alpha = kOverlayButtonAlpha;
-            strongSelf.refreshButton.alpha = kRefreshButtonAlpha;
-            if (!badgesHidden) {
-                strongSelf.dashPill.alpha = kOverlayButtonAlpha;
-                strongSelf.perfPill.alpha = perfAlpha;
-            }
-        }];
-    } else {
-        self.floatingButton.alpha = kOverlayButtonAlpha;
-        self.refreshButton.alpha = kRefreshButtonAlpha;
-        if (!badgesHidden) {
-            self.dashPill.alpha = kOverlayButtonAlpha;
-            self.perfPill.alpha = perfAlpha;
-        }
+    self.floatingButton.alpha = kOverlayButtonAlpha;
+    self.refreshButton.alpha = kRefreshButtonAlpha;
+    if (!badgesHidden) {
+        self.dashPill.alpha = kOverlayButtonAlpha;
+        self.perfPill.alpha = perfAlpha;
     }
 }
 
 - (void)startOverlay {
     UIWindowScene *scene = [self findActiveWindowScene];
-    if (!scene) return;
-    if (!self.overlayWindow) {
-        self.overlayWindow = [[IGRevOverlayWindow alloc] initWithWindowScene:scene];
-        self.overlayWindow.windowLevel = UIWindowLevelNormal + 1000.0f;
-        self.overlayWindow.backgroundColor = [UIColor clearColor];
-        self.overlayWindow.rootViewController = [[IGRevOverlayViewController alloc] init];
-    } else if (self.overlayWindow.windowScene != scene) {
-        self.overlayWindow.windowScene = scene;
-    }
-    self.overlayWindow.hidden = NO;
-    [self attachThreeFingerGestureToScene:scene];
+    UIWindow *hostWindow = FindHostKeyWindowInScene(scene);
+    if (!hostWindow) return;
 
-    UIView *container = self.overlayWindow.rootViewController.view;
+    if (!self.overlayContainer) {
+        self.overlayContainer = [[IGRevOverlayContainerView alloc] initWithFrame:hostWindow.bounds];
+    }
+    if (self.overlayContainer.superview != hostWindow) {
+        self.overlayContainer.frame = hostWindow.bounds;
+        [hostWindow addSubview:self.overlayContainer];
+    }
+    [hostWindow bringSubviewToFront:self.overlayContainer];
+
+    UIView *container = self.overlayContainer;
     if (!container) return;
 
     CGFloat containerW = (container.bounds.size.width > 100.0f) ? container.bounds.size.width : UIScreen.mainScreen.bounds.size.width;
-    CGFloat safeTop = MAX(container.safeAreaInsets.top, self.overlayWindow.safeAreaInsets.top);
+    CGFloat safeTop = MAX(container.safeAreaInsets.top, hostWindow.safeAreaInsets.top);
     if (safeTop < 20.0f) {
         for (UIWindow *w in scene.windows)
-            if (w != self.overlayWindow && w.safeAreaInsets.top > safeTop) safeTop = w.safeAreaInsets.top;
+            if (w.safeAreaInsets.top > safeTop) safeTop = w.safeAreaInsets.top;
     }
     CGFloat dashY = MAX(72.0f, safeTop + 10.0f);
     self.currentDashY = dashY;
@@ -2016,16 +1912,14 @@ static void ResetInstagramUIStateInScene(UIWindowScene *scene) {
 
     if (!self.coldStartHideScheduled) {
         self.coldStartHideScheduled = YES;
-        [self setOverlayButtonsHidden:NO animated:NO];
-    } else {
-        [self setOverlayButtonsHidden:self.overlayButtonsHidden animated:NO];
+        [self applyOverlayVisibility];
     }
 }
 
 - (BOOL)toggleBadges {
     BOOL hidden = ![NSUserDefaults.standardUserDefaults boolForKey:kBadgesHiddenKey];
     [NSUserDefaults.standardUserDefaults setBool:hidden forKey:kBadgesHiddenKey];
-    [self setOverlayButtonsHidden:self.overlayButtonsHidden animated:NO];
+    [self applyOverlayVisibility];
     return hidden;
 }
 
@@ -2036,8 +1930,8 @@ static void ResetInstagramUIStateInScene(UIWindowScene *scene) {
 
 - (void)showHUD {
     if (self.isHUDVisible) return;
-    if (!self.overlayWindow) [self startOverlay];
-    UIView *container = self.overlayWindow.rootViewController.view;
+    if (!self.overlayContainer || !self.overlayContainer.superview) [self startOverlay];
+    UIView *container = self.overlayContainer;
     if (!container) return;
 
     CGRect b = container.bounds;
